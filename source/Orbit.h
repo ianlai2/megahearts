@@ -1,0 +1,557 @@
+#pragma once
+#include "Engine.h"
+#include <array>
+#include <cmath>
+#include <algorithm>
+
+// Orbit: three independent generators per voice, delayed cross-modulation,
+// three stereo buses. Parameters are sampled once at each block boundary.
+struct Orbit final : Engine
+{
+    using Str = juce::String;
+    static constexpr int poly = 64, stacks = 7, routes = 12, slots = 64;
+    static constexpr float tau = 6.283185307179586f;
+    int osc[3], xmod, env, lfo, voice, sample, lane[3], macro, matrix, wheels, switches, automation;
+    bool soloActive=false;
+    float val[256]{}, goal[256]{}, ramp[256]{};
+    int remaining[256]{};
+    bool firstBlock=true;
+    float sr = 48000, glide = 1, rootHz = 261.6256f;
+    static float clip(float a, float l=0.f, float h=1.f) { return std::clamp(a,l,h); }
+    static float frac(float a) { return a-std::floor(a); }
+    static float hz(float n) { return 440.f*std::exp2((n-69.f)/12.f); }
+
+    Orbit()
+    {
+        for (int i=0; i<3; ++i) {
+            Str g = Str("Generator ")+Str(i+1);
+            osc[i]=choice(g,"Source",{"Off","Sine","Triangle","Saw","Pulse","Morph","Wavetable","Noise","Steps","Sample","Granular"},i==0?3:0);
+            add(g,"Level",0,2,1);
+            add(g,"Shape",0,1,.5f);
+            choice(g,"Output",{"Lane 1","Lane 2","Lane 3","Master","Mod only"},i);
+            add(g,"Pitch",-48,48,0,1,"st");
+            add(g,"Fine",-100,100,0,.1f,"ct");
+            add(g,"Harmonic",0,16,1);
+            add(g,"Shift",-500,500,0,.1f,"Hz");
+            add(g,"Unison",1,stacks,1,1);
+            add(g,"Detune",0,100,10,.1f,"ct");
+            add(g,"Spread",0,1,.7f);
+            add(g,"Pan",-1,1,0);
+        }
+        for (int i=0; i<3; ++i) {
+            auto tag=Str(i+1)+" ";
+            auto first=choice("Cross mod",tag+"From",{"None","Gen 1","Gen 2","Gen 3"});
+            if (!i) xmod=first;
+            choice("Cross mod",tag+"Mode",{"Phase","Linear FM","Exp FM","Ring","Shape"});
+            add("Cross mod",tag+"Amount",-1,1,0);
+            add("Cross mod",tag+"Phase rnd",0,1,0);
+        }
+        for (int i=0; i<2; ++i) {
+            Str t=i?"Mod ":"Amp ";
+            auto first=add("Envelopes",t+"attack",.1f,8000,5,.1f,"ms",150);
+            if (!i) env=first;
+            add("Envelopes",t+"decay",1,8000,200,.1f,"ms",250);
+            add("Envelopes",t+"sustain",0,1,i?0.f:.8f);
+            add("Envelopes",t+"release",1,12000,160,.1f,"ms",300);
+        }
+        voice=add("Voice","Polyphony",1,poly,8,1);
+        choice("Voice","Mono",{"Retrigger","Legato"});
+        add("Voice","Glide time",0,5000,100,.1f,"ms",452);
+        choice("Voice","Glide mode",{"Always","Legato"});
+        add("Voice","Master pitch",-60,60,0,.01f,"st");
+        add("Voice","Bend range",0,48,2,1,"st");
+        add("Voice","Velocity",0,1,1);
+        add("Voice","Master gain",-96,10,0,.1f,"dB",-9.1f);
+        sample=add("Sample","Root",0,127,60,1);
+        add("Sample","Start",0,.999f,0);
+        add("Sample","Length",.001f,1,1);
+        choice("Sample","Loop",{"One shot","Loop","Sustain","Ping pong","Reverse"},1);
+        add("Sample","Grain size",5,500,90,.1f,"ms");
+        add("Sample","Density",1,8,4,1);
+        add("Sample","Spray",0,1,.08f);
+        add("Sample","Pitch rnd",0,12,0,.01f,"st");
+        add("Sample","Pan rnd",0,1,.6f);
+        add("Sample","Reverse rnd",0,1,0);
+        choice("Sample","Frame size",{"256","512","1024","2048","4096"},3);
+        for (int i=0;i<3;++i) {
+            auto g=Str("Lane ")+Str(i+1);
+            lane[i]=choice(g,"Filter",{"Off","Low pass","High pass","Band pass","Notch","All pass","LP 24","HP 24"});
+            add(g,"Cutoff",20,20000,2500,.1f,"Hz",1000);
+            add(g,"Q",.5f,15,.707f,.001f,"",2);
+            add(g,"Key track",-1,1,0);
+            choice(g,"Drive type",{"Off","Soft","Clip","Sine","Fold"});
+            add(g,"Drive",0,36,6,.01f,"dB");
+            add(g,"Bias",-1,1,0);
+            choice(g,"Order",{"Drive first","Filter first"});
+            add(g,"Mix",0,100,100,.1f,"%");
+            add(g,"Gain",-96,10,0,.1f,"dB",-9.1f);
+            if (i==0) choice(g,"Send",{"Master","Lane 2","Lane 3","Mute"});
+            if (i==1) choice(g,"Send",{"Master","Lane 3","Mute"});
+            if (i==2) choice(g,"Send",{"Master","Mute"});
+        }
+        for (int i=0;i<2;++i) {
+            Str t=Str(i+1)+" ";
+            auto first=choice("LFOs",t+"Wave",{"Sine","Triangle","Saw","Pulse","Hold"});
+            if (!i) lfo=first;
+            add("LFOs",t+"Speed",.01f,100,1,.01f,"Hz",2);
+            choice("LFOs",t+"Sync",{"Free","8 beats","4 beats","2 beats","1 beat","1/2 beat","1/4 beat","1/8 beat"});
+            add("LFOs",t+"Phase",0,1,0);
+        }
+        for (int i=0;i<8;++i) {
+            auto idx=add("Macros","Macro "+Str(i+1),0,100,0,.1f,"%");
+            if (!i) macro=idx;
+        }
+        juce::StringArray sources={"Off","Amp env","Mod env","LFO 1","LFO 2","Velocity","Key","Wheel","Pressure","Random",
+             "Macro 1","Macro 2","Macro 3","Macro 4","Macro 5","Macro 6","Macro 7","Macro 8"};
+        for(int i=0;i<slots;++i) sources.add("Slot "+Str(i+1));
+        for (int i=0;i<routes;++i) {
+            Str g="Matrix "+Str(1+i/4), t=Str(i+1)+" ";
+            auto idx=choice(g,t+"From",sources);
+            if (!i) matrix=idx;
+            choice(g,t+"To",{"Pitch","Gain","Pan","1 Pitch","1 Level","1 Pan","1 Shape","1 Xmod",
+               "2 Pitch","2 Level","2 Pan","2 Shape","2 Xmod","3 Pitch","3 Level","3 Pan","3 Shape","3 Xmod",
+               "1 Cutoff","1 Q","1 Drive","2 Cutoff","2 Q","2 Drive","3 Cutoff","3 Q","3 Drive"});
+            add(g,t+"Depth",-1,1,0);
+        }
+        wheels=add("Voice","Pitch wheel",-100,100,0,.1f,"%");
+        add("Voice","Mod wheel",0,100,0,.1f,"%");
+        choice("Voice","Glide",{"Off","On"});
+        for (int i=0;i<3;++i) {
+            auto idx=choice("Mixer","Mute "+Str(i+1),{"Off","On"});
+            if(!i) switches=idx;
+            choice("Mixer","Solo "+Str(i+1),{"Off","On"});
+        }
+        for(int i=0;i<slots;++i) {
+            auto idx=add("Automation "+Str(1+i/8),"Slot "+Str(i+1),0,100,0,.1f,"%");
+            if(!i) automation=idx;
+        }
+        jassert(controls.size() <= std::size(val));
+    }
+
+    struct SampleData {
+        juce::AudioBuffer<float> wave;
+        int count = 0;
+        double rate = 0;
+        float at(int ch,double position) const {
+            if (!(position >= 0 && position < count)) return 0;
+            int a=int(position);
+            auto data=wave.getReadPointer(ch);
+            return data[a]+float(position-a)*(data[a+1]-data[a]);
+        }
+        float table(float phase,float frame,int width) const {
+            if (count < 2) return 0;
+            width=std::min(count,width);
+            float pos=phase*width, row=frame*(count/width-1);
+            int x=std::min(width-1,int(pos)), a=int(row), b=std::min(count/width-1,a+1);
+            auto lookup=[&](int r) {
+                auto data=wave.getReadPointer(0)+width*r;
+                return data[x]+(pos-x)*(data[(x+1)%width]-data[x]);
+            };
+            return lookup(a)+(row-a)*(lookup(b)-lookup(a));
+        }
+    };
+    juce::SpinLock waveLock;
+    std::unique_ptr<SampleData> audio = std::make_unique<SampleData>();
+    void loadFile(juce::File file) override {
+        auto next=std::make_unique<SampleData>();
+        if (file.existsAsFile()) {
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(file));
+            if (reader && reader->lengthInSamples>1 && reader->sampleRate>0) {
+                next->count = int(std::min<juce::int64>(reader->lengthInSamples, 12000000));
+                next->rate=reader->sampleRate;
+                next->wave.setSize(2,next->count+1);
+                next->wave.clear();
+                if (!reader->read(&next->wave,0,next->count,0,true,true)) return;
+                if (reader->numChannels==1) next->wave.copyFrom(1,0,next->wave,0,0,next->count);
+                for (int c=0;c<2;++c) {
+                    auto data=next->wave.getWritePointer(c);
+                    for(int j=0;j<next->count;++j)
+                        data[j]=std::isfinite(data[j])?clip(data[j],-4,4):0;
+                }
+            }
+        }
+        juce::SpinLock::ScopedLockType lock(waveLock);
+        next.swap(audio);
+    }
+
+    struct ADSR {
+        float level=0, release=0;
+        int stage=1;
+        float tick(const float* a,float ms,bool held) {
+            if (!held && stage!=4 && stage) { stage=4; release=level; }
+            switch (stage) {
+            case 1: if ((level+=ms/a[0])>=1) {stage=2; level=1;} break;
+            case 2: if ((level-=ms*(1-a[2])/a[1])<=a[2]) stage=3; break;
+            case 4: if ((level-=ms*release/a[3])<=0) { level=0; stage=0; } break;
+            }
+            if (stage==3) level=a[2];
+            return level;
+        }
+    };
+    struct Filter {
+        float ic1=0, ic2=0;
+        float run(float in,float g,float k,int type) {
+            float bp=(ic1+g*(in-ic2))/(1+g*(g+k));
+            float lp=ic2+bp*g;
+            ic1=2*bp-ic1; ic2=2*lp-ic2;
+            switch (type) {
+                case 2: case 7: return in-k*bp-lp;
+                case 3: return bp;
+                case 4: return in-k*bp;
+                case 5: return in-2*k*bp;
+                default: return lp;
+            }
+        }
+    };
+    struct Grain { double pos=0, speed=0; float phase=1, step=0, pan=0; };
+    struct Generator {
+        float phase[stacks]{}, previous=0, noise=0, oldNoise=0, timer=0;
+        double cursor[stacks]{};
+        Grain grains[8];
+    };
+    struct Voice {
+        int note=-1, chan=0;
+        uint64_t id=0;
+        bool down=false;
+        float velocity=0, pitch=0, random=0, phase[2]{}, hold[2]{};
+        ADSR amp, mod;
+        Generator gen[3];
+        Filter filter[3][2][2];
+    } voices[poly];
+    struct Channel {
+        float bend=0,wheel=0,pressure=0;
+        bool sustain=false;
+        uint64_t order[128]{};
+        float vel[128]{};
+    } channels[16];
+    uint64_t counter=0;
+    float lastNote=-1, increment[2]{}, spread[3][stacks]{}, detune[3][stacks]{};
+    uint32_t seed=27;
+    float rnd() {
+        seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
+        return float(seed>>8)*(1.f/8388608.f)-1.f;
+    }
+    void trigger(int chan,int note,float vel) {
+        int limit=int(val[voice]);
+        auto pick=voices;
+        bool overlapping=false;
+        for (int i=0;i<limit;++i) {
+            auto& v=voices[i];
+            if (v.note<0) { pick=&v; continue; }
+            overlapping |= v.down;
+            if (pick->note>=0 && (v.down!=pick->down ? !v.down : v.id<pick->id)) pick=&v;
+        }
+        if (!(limit==1 && overlapping && val[voice+1]>0)) {
+            *pick=Voice{};
+            pick->pitch=lastNote>=0 && (overlapping || val[voice+3]==0) ? lastNote : float(note);
+            pick->random=rnd();
+            pick->hold[0]=rnd(); pick->hold[1]=rnd();
+            for (int i=0;i<3;++i) {
+                if (val[osc[i]]==8) {
+                    pick->gen[i].noise=rnd();
+                    pick->gen[i].oldNoise=rnd();
+                }
+                for (auto& phase: pick->gen[i].phase) phase=frac(rnd()*.5f*val[xmod+4*i+3]);
+            }
+        }
+        lastNote=float(note);
+        pick->id=++counter;
+        pick->note=note; pick->chan=chan; pick->velocity=vel; pick->down=true;
+    }
+    void event(const juce::MidiMessage& m) {
+        int c=m.getChannel()-1;
+        if (c<0 || c>=16) return;
+        auto& channel=channels[c];
+        if (m.isNoteOn()) {
+            int n=m.getNoteNumber();
+            channel.order[n]=counter+1;
+            trigger(c,n,channel.vel[n]=m.getFloatVelocity());
+        } else if (m.isNoteOff()) {
+            int n=m.getNoteNumber();
+            channel.order[n]=0;
+            if (val[voice]==1 && voices[0].note==n && voices[0].chan==c) {
+                int prev=int(std::max_element(channel.order,channel.order+128)-channel.order);
+                if (channel.order[prev]) {trigger(c,prev,channel.vel[prev]); return;}
+            }
+            for (auto& v:voices) if(v.chan==c && v.note==n) v.down=false;
+        } else if (m.isAllNotesOff() || m.isAllSoundOff()) {
+            channel=Channel{};
+            for (auto& v:voices) if (v.chan==c) {
+                v.down=false;
+                if (m.isAllSoundOff()) v.note=-1;
+            }
+        } else if (m.isPitchWheel()) channel.bend=(m.getPitchWheelValue()-8192)/8192.f;
+        else if (m.isChannelPressure()) channel.pressure=m.getChannelPressureValue()/127.f;
+        else if (m.isControllerOfType(1)) channel.wheel=m.getControllerValue()/127.f;
+        else if (m.isControllerOfType(64)) channel.sustain=m.getControllerValue()>=64;
+    }
+    static float blep(float phase,float inc) {
+        if (phase<inc) { float t=phase/inc-1; return -t*t; }
+        if (phase>1-inc) { float t=(phase-1)/inc+1; return t*t; }
+        return 0;
+    }
+    static float shapeWave(int type,float t,float dt,float shape) {
+        // Move the midpoint of the cycle without changing the cycle length.
+        if(type<=3 && shape!=.5f) {
+            const float pivot=.05f+.9f*shape;
+            t=t<pivot?.5f*t/pivot:.5f+.5f*(t-pivot)/(1-pivot);
+        }
+        float tri=1-4*std::abs(t-.5f);
+        if (type==2) return tri;
+        if (type==1) return std::sin(tau*t);
+        float saw=2*t-1-blep(t,dt);
+        if(type==3) return saw;
+        float width=type==4?.02f+.96f*shape:.5f;
+        float pulse=(t<width?1.f:-1.f)+blep(t,dt)-blep(frac(t-width),dt);
+        if (type==4) return pulse;
+        float knots[]={std::sin(tau*t),tri,saw,pulse};
+        int k=std::min(2,int(shape*3));
+        return knots[k]+(shape*3-k)*(knots[k+1]-knots[k]);
+    }
+
+    struct Pair {
+        float l=0,r=0;
+        void add(Pair v) { l+=v.l; r+=v.r; }
+        void pan(float gain,float balance) {
+            balance=clip(balance,-1,1);
+            l*=gain*std::sqrt(1-balance); r*=gain*std::sqrt(1+balance);
+        }
+    };
+    Pair granulate(Generator& gen,double step,float shape) {
+        auto a=val+sample;
+        auto len=a[4]*.001f*sr;
+        if ((gen.timer-=1)<=0) {
+            for (auto& grain: gen.grains) if (grain.phase>=1) {
+                grain.pos=clip(a[1]+a[2]*shape+rnd()*a[6])*double(audio->count-1);
+                grain.speed=step*std::exp2(a[7]*rnd()/12.f)*((rnd()+1)*.5f<a[9]?-1:1);
+                grain.pan=rnd()*a[8];
+                grain.phase=0;
+                grain.step=1.f/len;
+                break;
+            }
+            gen.timer+=len/a[5];
+        }
+        Pair out;
+        for (auto& grain:gen.grains) if (grain.phase<1) {
+            Pair block{audio->at(0,grain.pos),audio->at(1,grain.pos)};
+            block.pan((1-std::cos(tau*grain.phase))*.5f/std::sqrt(a[5]),grain.pan);
+            out.add(block);
+            grain.pos+=grain.speed;
+            grain.phase+=grain.step;
+        }
+        return out;
+    }
+    Pair sampler(double& cursor,double step,bool held) const {
+        auto a=val+sample;
+        int mode=int(a[3]);
+        double begin=double(a[1])*audio->count;
+        double length=std::max(1.,std::min(audio->count-begin,double(a[2])*audio->count));
+        double pos=cursor;
+        cursor+=step;
+        if (mode==0 || (mode==2 && !held)) {
+            if (pos<0 || pos>=length) return {};
+        } else {
+            double period=mode==3?2*length:length;
+            if (cursor>=period || cursor<0) cursor-=period*std::floor(cursor/period);
+            if (mode==3 && pos>=length) pos=2*length-1-pos;
+            if (mode==4) pos=length-1-pos;
+        }
+        pos+=begin;
+        return { audio->at(0,pos),audio->at(1,pos) };
+    }
+    Pair renderGenerator(Voice& v,int i,float base,const float* mod,bool held) {
+        auto& gen=v.gen[i];
+        auto a=val+osc[i];
+        int type=int(a[0]);
+        if (!type) return {};
+        auto x=val+xmod+4*i;
+        int from=int(x[0])-1;
+        float amount=from<0 ? 0.f : clip(x[2]+mod[4],-1,1);
+        float cross=from<0 ? 0.f : clip(v.gen[from].previous,-1,1)*amount;
+        int mode=int(x[1]);
+        float shape=clip(a[2]+mod[3]+(mode==4?cross:0));
+        float f=base*std::exp2((a[4]+a[5]*.01f+clip(mod[0],-2,2)*24)/12.f)*a[6]+a[7];
+        if(mode==1) f*=1+4*cross;
+        if(mode==2) f*=std::exp2(4*cross);
+        f=clip(f,-.48f*sr,.48f*sr);
+        int n=(type==7 || type==8 || type==10) ? 1 : int(a[8]);
+        Pair sum;
+        if(type==10) sum=granulate(gen,(f/rootHz)*audio->rate/sr,shape);
+        else for (int j=0;j<n;++j) {
+            float freq=f*detune[i][j];
+            float dt=clip(freq/sr,-.48f,.48f);
+            float phase=frac(gen.phase[j]+(mode==0?2*cross:0));
+            float next=gen.phase[j]+dt;
+            gen.phase[j]=frac(next);
+            Pair y;
+            if(type==9) y=sampler(gen.cursor[j],(freq/rootHz)*audio->rate/sr,held);
+            else {
+                float value=0;
+                if (type==7) {
+                    // White at zero, progressively darker with increasing shape.
+                    float c=std::exp2(-shape*8.f);
+                    gen.noise+=c*(rnd()-gen.noise);
+                    value=gen.noise*std::sqrt((2-c)/c);
+                } else if (type==8) {
+                    const float t=shape>0?clip(phase/shape):1;
+                    value=gen.oldNoise+(gen.noise-gen.oldNoise)*t*t*(3-2*t);
+                    if (next>=1 || next<0) { gen.oldNoise=gen.noise; gen.noise=rnd(); }
+                } else if(type==6) value=audio->table(phase,shape,256<<int(val[sample+10]));
+                else value=shapeWave(type,phase,std::abs(dt),shape);
+                y={value,value};
+            }
+            y.pan(1,spread[i][j]*a[10]);
+            sum.add(y);
+        }
+        float level=clip(a[1]+mod[1],0,2);
+        if(mode==3) level*=1-std::abs(amount)+cross;
+        sum.pan(level/std::sqrt(float(n)),a[11]+mod[2]);
+        return sum;
+    }
+    static float drive(float s,int type,float g,float bias) {
+        if(!type) return s;
+        auto distort=[&](float t) {
+            if(type==1) return std::tanh(t);
+            if(type==2) return clip(t,-1,1);
+            if(type==3) return std::sin(t);
+            return 1-4*std::abs(frac((t+1)*.25f)-.5f);
+        };
+        return distort(s*g+bias)-distort(bias);
+    }
+    Pair laneFX(Voice& v,int i,Pair in,const float* mod) const {
+        auto a=val+lane[i];
+        int filter=int(a[0]), sat=int(a[4]);
+        float g=0,k=0,boost=1;
+        if (filter) {
+            float cutoff=a[1]*std::exp2(clip(mod[0]*7+(v.note-60)*a[3]/12,-12,12));
+            g=std::tan(tau*.5f*clip(cutoff/sr,.0001f,.46f));
+            k=1/clip(a[2]+mod[1]*10,.5f,15);
+        }
+        if(sat) boost=juce::Decibels::decibelsToGain(clip(a[5]+mod[2]*36,0,48));
+        auto gain=juce::Decibels::decibelsToGain(a[9],-96.f);
+        auto channel=[&](float dry,int ch) {
+            float wet=dry;
+            if (a[7]==0) wet=drive(wet,sat,boost,a[6]);
+            if (filter) wet=v.filter[i][ch][0].run(wet,g,k,filter);
+            if (filter>5) wet=v.filter[i][ch][1].run(wet,g,k,filter);
+            if (a[7]!=0) wet=drive(wet,sat,boost,a[6]);
+            return gain*(dry+a[8]*.01f*(wet-dry));
+        };
+        return { channel(in.l,0),channel(in.r,1) };
+    }
+    float lfoTick(Voice& v,int i) {
+        auto a=val+lfo+4*i;
+        float t=frac(v.phase[i]+a[3]);
+        v.phase[i]+=increment[i];
+        if (v.phase[i]>=1) { v.phase[i]-=1; v.hold[i]=rnd(); }
+        switch(int(a[0])) {
+            case 1:return 1-4*std::abs(t-.5f);
+            case 2:return 2*t-1;
+            case 3:return t<.5f?1.f:-1.f;
+            case 4:return v.hold[i];
+            default:return std::sin(t*tau);
+        }
+    }
+    Pair renderVoice(Voice& v) {
+        auto& chan=channels[v.chan];
+        bool held=v.down || (chan.sustain && v.amp.stage!=4);
+        float amp=v.amp.tick(val+env,1000/sr,held);
+        if (v.amp.stage==0) { v.note=-1; return {}; }
+        const float sources[]={0,amp,v.mod.tick(val+env+4,1000/sr,held),lfoTick(v,0),
+            lfoTick(v,1),v.velocity,(v.note-60)/60.f,clip(chan.wheel+val[wheels+1]*.01f),chan.pressure,v.random};
+        float mods[27]{};
+        for (int i=0;i<routes;++i) {
+            auto route=val+matrix+3*i;
+            int src=int(route[0]);
+            if (src>0) {
+                float input=src<10?sources[src]:.01f*val[src<18?macro+src-10:automation+src-18];
+                mods[int(route[1])]+=route[2]*input;
+            }
+        }
+        v.pitch+=glide*(v.note-v.pitch);
+        float bend=clip(chan.bend+.01f*val[wheels],-1,1);
+        float base=hz(v.pitch+val[voice+4]+bend*val[voice+5]+24*clip(mods[0],-2,2));
+        Pair buses[4]{}, gen[3]{};
+        for(int i=0;i<3;++i) {
+            gen[i]=renderGenerator(v,i,base,mods+3+5*i,held);
+            int send=int(val[osc[i]+3]);
+            if (send!=4 && (!soloActive || (send<3 && val[switches+2*send+1]>0))) buses[send].add(gen[i]);
+        }
+        for (int i=0;i<3;++i) {
+            v.gen[i].previous=.5f*(gen[i].l+gen[i].r);
+            int send=int(val[lane[i]+10]);
+            if (send+i<3 && val[switches+2*i]==0) buses[send?send+i:3].add(laneFX(v,i,buses[i],mods+18+3*i));
+        }
+        buses[3].pan(amp*(1-val[voice+6]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2]);
+        return buses[3];
+    }
+    void prepare(double rate,int) override {
+        sr=float(rate); counter=0; lastNote=-1; seed=27; firstBlock=true;
+        for(auto& v:voices) v=Voice{};
+        for(auto& channel:channels) channel=Channel{};
+    }
+    void process(juce::AudioBuffer<float>& stereo,juce::MidiBuffer& midi,double bpm) override {
+        stereo.clear();
+        // Ramp continuous performance controls for 5 ms, carrying ramps across
+        // small host buffers. Choices and stepped values always jump together.
+        int active[256], count=0;
+        for(int i=0;i<int(controls.size());++i) {
+            const auto& c=controls[size_t(i)];
+            const float input=p(i);
+            float target=std::isfinite(input)?clip(input,c.lo,c.hi):c.initial;
+            if(c.step==1) target=std::round(target);
+            if(firstBlock || c.step==1 || (i>=voice && i<lane[0]) || (i>=lfo && i<macro)) {
+                val[i]=goal[i]=target; remaining[i]=0;
+            } else if(target!=goal[i]) {
+                goal[i]=target;
+                remaining[i]=std::max(1,int(.005f*sr));
+                ramp[i]=(target-val[i])/remaining[i];
+            }
+            if(remaining[i]) active[count++]=i;
+        }
+        firstBlock=false;
+        juce::SpinLock::ScopedTryLockType lock(waveLock);
+        if (!lock.isLocked()) {
+            for(auto evt:midi) if (evt.numBytes<=3) event(evt.getMessage());
+            return;
+        }
+        for(int i=int(val[voice]);i<poly;++i) if(voices[i].note>=0) voices[i]=Voice{};
+        soloActive=val[switches+1]>0 || val[switches+3]>0 || val[switches+5]>0;
+        glide=val[wheels+2]>0 && val[voice+2]>0 ? 1-std::exp(-4605.17f/(val[voice+2]*sr)):1.f;
+        rootHz=hz(val[sample]);
+        for(int i=0;i<2;++i) {
+            auto a=val+lfo+4*i;
+            increment[i]=(a[2]>0 ? float(bpm/60.)*std::exp2(a[2]-4) : a[1])/sr;
+        }
+        for(int i=0;i<3;++i) {
+            auto a=val+osc[i];
+            for(int j=0;j<stacks;++j) {
+                float x=a[8]<=1?0:2*j/(a[8]-1)-1;
+                spread[i][j]=x;
+                detune[i][j]=std::exp2(x*goal[osc[i]+9]/1200);
+            }
+            if (a[0]==7 || a[0]==8 || a[0]==10) { spread[i][0]=0; detune[i][0]=1; }
+        }
+        // Leave 12 dB of internal headroom for polyphony at unity master gain.
+        float gain=.25118864f*juce::Decibels::decibelsToGain(val[voice+7],-96.f);
+        auto l=stereo.getWritePointer(0), r=stereo.getWritePointer(1);
+        auto iter=midi.begin();
+        for(int frame=0;frame<stereo.getNumSamples();++frame) {
+            for(int j=count-1;j>=0;--j) {
+                const int i=active[j];
+                if(--remaining[i]) val[i]+=ramp[i];
+                else { val[i]=goal[i]; active[j]=active[--count]; }
+            }
+            while(iter!=midi.end() && (*iter).samplePosition<=frame) {
+                if ((*iter).numBytes<=3) event((*iter).getMessage());
+                ++iter;
+            }
+            Pair out;
+            for(int i=0;i<int(val[voice]);++i) if(voices[i].note>=0) out.add(renderVoice(voices[i]));
+            l[frame]=std::tanh(out.l*gain);
+            r[frame]=std::tanh(out.r*gain);
+        }
+    }
+};

@@ -1,0 +1,45 @@
+# Build output
+build/
+b/
+b-*/
+out/
+*_artefacts/
+_deps/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+build.ninja
+.ninja_*
+compile_commands.json
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.exe
+*.manifest
+
+# Built plugins go to GitHub releases, not git
+*.vst3
+*.zip
+
+# Logs and measurement captures
+*.log
+*.npy
+*.bin
+*.wav
+__pycache__/
+*.pyc
+
+# Vendored Python packages
+pylib/
+
+# Parameter dumps from third-party plugins
+tools/*.txt
+
+# Editor and OS files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
