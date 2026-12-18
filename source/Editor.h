@@ -46,6 +46,9 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     float envScale=1;
     bool keysOpen=false;                 // Orbit keyboard over the plot
     int keysLow=36,keyHeld=-1;
+#if defined(PW_ORBIT_INPUT)
+    pwvis::OrbitMouse orbitMouse;        // owned by Codex, defined in VisualOrbit.h
+#endif
     static constexpr int N=Processor::fftN;
     dsp::FFT fft{12};
     dsp::WindowingFunction<float> window{N,dsp::WindowingFunction<float>::hann};
@@ -93,7 +96,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         }
         if(isEQ()){
             channel=button("Edit A",194,72,80,[this]{
-                if(e.p(0)==0){remember();set(0,1);}
+                if(!split()){remember();set(equaliser().linkIx(),0);}
                 which^=1;channel->setButtonText(which?"Edit B":"Edit A");
                 if(dev.id==0)choose(1+4*which);
             });
@@ -142,6 +145,11 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         set(k,e.controls[size_t(k)].options.size()?float(i):float(i)/float(n-1));
     }
     bool isEQ()const{return dev.id==0||dev.id==8;}
+    // Contour and Vertex: controls are addressed by name, see the layout notes in Filters.h.
+    Equalizer& equaliser()const{return static_cast<Equalizer&>(e);}
+    bool split()const{return isEQ()&&!equaliser().linked();}   // channels are edited separately
+    int field(int j,Equalizer::Field f)const{return Equalizer::ctl(j,f);}
+    float bandFreq(int j)const{return float(dev.id==0?Equalizer::thirdOctave(j):Equalizer::bandHz(e.p(field(j,Equalizer::Freq)),e.p(Equalizer::Offset)));}
     void remember(){record(dev.snapshot());}
     void record(ValueTree before){
         if(back.size()>=50)back.erase(back.begin());
@@ -185,6 +193,9 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         dev.page=jlimit(0,pages.size()-1,index);
         current.clear();
         for(int k=0;k<int(e.controls.size());k++)if(e.controls[k].group==pages[dev.page])current.push_back(k);
+#if defined(PW_ORBIT_INPUT)
+        if(dev.id==6)orbitMouse.filter(*this);
+#endif
         rackPage();
         if(dev.id==0 && dev.page>0){which=dev.page>=5;if(channel)channel->setButtonText(which?"Edit B":"Edit A");}
         const int row=int(std::find(order.begin(),order.end(),dev.page)-order.begin());
@@ -347,12 +358,12 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         // curve out of every bin, so the result is measured from the input and a second Match
         // changes nothing. Levels are averaged over a sixth of an octave: one bin of a
         // noise-like signal varies by several dB.
-        const float depth=e.p(3)*.01f;
-        if(std::abs(depth)<.01f){hint="Raise Depth before matching";return;}
+        const float depth=e.p(Equalizer::Depth)*.01f*e.p(Equalizer::CMix);
+        if(std::abs(depth)<.01f){hint="Raise Depth and Mix before matching";return;}
         remember();double sum=0;int count=0;float diff[31]{};bool valid[31]{};
         auto& eq=static_cast<Equalizer&>(e);double rate=dev.rate.load();
         const double binHz=rate/N;if(eq.use2x(rate))rate*=2;
-        const auto chain=eq.design(e.p(0)?which:0,rate);
+        const auto chain=eq.design(split()?which:0,rate);
         for(int i=0;i<31;i++){
             const int lo=std::max(1,int(std::ceil(centres[i]*.944/binHz))),hi=std::min(N/2-1,int(std::floor(centres[i]*1.059/binHz)));
             const int from=lo<=hi?lo:bin(centres[i]),to=lo<=hi?hi:from;
@@ -376,13 +387,13 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     }
     // Vertex: type of the next filter added on the 0 dB line.
     void addMenu(Point<int> screen){
-        auto& shapes=e.controls[Equalizer::base(0)].options;PopupMenu m;
+        auto& shapes=e.controls[size_t(field(0,Equalizer::Shape))].options;PopupMenu m;
         m.addItem(100,"By position",true,addShape==0);
         for(int i=1;i<shapes.size();i++)m.addItem(i,shapes[i],true,addShape==i);
         popup(m,screen,[this](int id){
             if(id<=0)return;
             addShape=id==100?0:id;
-            tool->setButtonText("Add: "+(addShape?e.controls[Equalizer::base(0)].options[addShape]:S("By position")));
+            tool->setButtonText("Add: "+(addShape?e.controls[size_t(field(0,Equalizer::Shape))].options[addShape]:S("By position")));
         });
     }
     static int shapeFor(float f){return f<40?5:f<150?2:f>12000?6:f>5000?3:1;}
@@ -442,21 +453,19 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(isEQ()){
             auto& eq=static_cast<Equalizer&>(e);double rate=dev.rate.load();if(eq.use2x(rate))rate*=2;
             g.setColour(muted.withAlpha(.45f));g.drawHorizontalLine(int(yAt(0)),float(plot.getX()),float(plot.getRight()-30));
-            for(int c=int(e.p(0)>0);c>=0;c--){
+            for(int c=int(split());c>=0;c--){
                 auto chain=eq.design(c,rate);
                 line([&](float f){return yAt(float(chain.db(f,rate)));},c?Colour(0xffffbd70):accent,1.8f,false);
             }
             for(int j=0;j<(dev.id==0?31:Equalizer::bands);j++){
-                int b=Equalizer::base(j);
-                if(dev.id==8&&!e.p(b))continue;
-                float x=xAt(dev.id==0?centres[j]:e.p(b+1)*std::exp2(e.p(3)/12.f));
-                float y=yAt(dev.id==0?e.p(4+31*(e.p(0)?which:0)+j):e.p(b+2));
+                if(!bandShown(j))continue;
+                const auto at=handle(j);const float x=at.x,y=at.y;
                 if(x<plot.getX()||x>plot.getRight()||y<plot.getY()||y>bottom-20)continue; // outside the zoomed view
                 float r=dev.id==0?3.5f:6.f;
                 bool on=selected(j);
                 if(on)r+=1.5f;
-                g.setColour(on?(which&&e.p(0)?Colour(0xffffbd70):accent):dark);g.fillEllipse(x-r,y-r,2*r,2*r);
-                g.setColour((dev.id==8?e.p(b+5)==2:which&&e.p(0))?Colour(0xffffbd70):accent);
+                g.setColour(on?(which&&split()?Colour(0xffffbd70):accent):dark);g.fillEllipse(x-r,y-r,2*r,2*r);
+                g.setColour((dev.id==8?equaliser().channelOf(j)==2:which&&split())?Colour(0xffffbd70):accent);
                 g.drawEllipse(x-r,y-r,2*r,2*r,1.8f);
                 if(dev.id==8)text(g,S(j+1),{int(x)-13,int(y)-26,26,18},12,fg,Justification::centred);
             }
@@ -480,7 +489,11 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         int w=740/cols,h=n<=6?265:132;
         return Rectangle<int>(194+(slot%cols)*w,363+(slot/cols)*h,w-4,h-4);
     }
-    S display(int k){return controlText(e,k);}
+    // The host text of Vertex's "Enabled" is empty, as on the reference; show the option name here.
+    S display(int k){
+        auto& c=e.controls[size_t(k)];S t=controlText(e,k);
+        return t.isEmpty()&&c.options.size()?c.options[int(e.p(k))]:t;
+    }
     void paint(Graphics& g)override{
         g.fillAll(Colour(0xff161b21));g.setColour(Colour(0xff11151a));g.fillRect(0,0,getWidth(),67);
         g.setColour(accent);
@@ -492,7 +505,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             S wave=dev.fileName();
             text(g,wave.isEmpty()?"Drop a WAV here":(File(wave).existsAsFile()?"":"Missing   /   ")+File(wave).getFileName(),{356,72,468,28},14,muted);
         }else if(isEQ()){
-            text(g,e.p(0)==0?"LINKED":e.p(0)==1?"A   LEFT       B   RIGHT":"A   MID       B   SIDE",{572,72,358,28},13,muted,Justification::centredRight);
+            text(g,!split()?"LINKED":equaliser().midSide()?"A   MID       B   SIDE":"A   LEFT       B   RIGHT",{572,72,358,28},13,muted,Justification::centredRight);
         }else text(g,dev.id==2?"GROUP DELAY   /   Drag to tune":"SIGNAL PATH",{194,72,470,28},13,muted);
         graph(g);
         text(g,pages[dev.page],{195,316,500,42},20,fg,Justification::centredLeft,true);
@@ -533,8 +546,8 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         }
         g.setColour(Colour(0xff282f38));g.fillRect(16,649,984,1);
         S footer="Drag vertically    /    Shift for fine control    /    Double-click to reset";
-        if(dev.id==0)footer=sculpt?"Drag to paint bands    /    Scroll for brush size    /    Capture then Match":pencil?"Draw the curve    /    Drag or scroll the axis labels to pan and zoom"
-            :"Drag a band or a selection    /    Shift for fine    /    Delete resets    /    Capture then Match";
+        if(dev.id==0)footer=sculpt?"Drag to paint bands    /    Scroll for brush size    /    Reference then Match":pencil?"Draw the curve    /    Drag or scroll the axis labels to pan and zoom"
+            :"Drag a band or a selection    /    Shift for fine    /    Delete resets    /    Reference then Match";
         if(dev.id==8)footer="Click the 0 dB line to add    /    Shift fine    /    Alt Q    /    Ctrl slope    /    Scroll Q    /    Delete removes";
         if(hint.isNotEmpty())footer=hint;
         if(hover>=0)footer=e.controls[hover].group+"    /    "+dev.controlName(hover)+"     "+display(hover);
@@ -569,20 +582,18 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     int nearest(int x,int y){
         float best=18.f;int found=-1;
         for(int j=0;j<Equalizer::bands;j++){
-            int b=Equalizer::base(j);
-            if(e.p(b)==0)continue;
-            float d=std::hypot(xAt(e.p(b+1)*std::exp2(e.p(3)/12.f))-x,yAt(e.p(b+2))-y);
+            if(!bandShown(j))continue;
+            float d=handle(j).getDistanceFrom({float(x),float(y)});
             if(d<best){best=d;found=j;}
         }
         return found;
     }
     // Graph tools -----------------------------------------------------------
-    int gainControl(int j)const{return dev.id==0?4+(e.p(0)?31*which:0)+j:Equalizer::base(j)+2;}
-    bool bandShown(int j)const{return dev.id==0||e.p(Equalizer::base(j))>0;}
+    int gainControl(int j)const{return dev.id==0?Equalizer::cell(split()?which:0,j):field(j,Equalizer::Gain);}
+    bool bandShown(int j)const{return dev.id==0||e.p(field(j,Equalizer::Shape))>0;}
     int bandCount()const{return dev.id==0?31:Equalizer::bands;}
     Point<float> handle(int j)const{
-        float f=dev.id==0?centres[j]:e.p(Equalizer::base(j)+1)*std::exp2(e.p(3)/12.f);
-        return {xAt(f),yAt(e.p(gainControl(j)))};
+        return {xAt(bandFreq(j)),yAt(e.p(gainControl(j)))};
     }
     int handleAt(Point<int> p)const{
         int found=-1;float best=dev.id==0?14.f:18.f;
@@ -598,13 +609,14 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     void startGrab(){
         grab.clear();
         for(int j:sel){
-            int b=dev.id==0?0:Equalizer::base(j);
-            grab.push_back({dev.id==0?0.f:e.p(b+1),e.p(gainControl(j)),dev.id==0?0.f:e.p(b+3),dev.id==0?0.f:e.p(b+4)});
+            auto v=[&](Equalizer::Field f){return dev.id==0?0.f:e.p(field(j,f));};
+            grab.push_back({v(Equalizer::Freq),e.p(gainControl(j)),v(Equalizer::Q),v(Equalizer::Slope)});
         }
         grabbing=true;
     }
     // Shift is fine (1/10). Vertex: Alt drags Q, Ctrl drags slope; a cut or notch
-    // maps vertical movement to Q. Cut filters snap Q to 0.707, and at 6 dB/oct Q is 0.707.
+    // maps vertical movement to Q. Cut filters snap Q to the flat (Butterworth) setting, and
+    // use it at 6 dB/oct. Q runs 0..1 on a logarithmic scale: one octave of Q is log10(2)/3.
     void dragGroup(const MouseEvent& ev){
         float fine=ev.mods.isShiftDown()?.1f:1.f;
         float ddb=(dbAt(ev.y)-dbAt(downAt.y))*fine;
@@ -612,18 +624,19 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         for(size_t i=0;i<sel.size()&&i<grab.size();i++){
             auto& g0=grab[i];int j=sel[i];
             if(dev.id==0){set(gainControl(j),g0[1]+ddb);continue;}
-            int b=Equalizer::base(j);int shape=int(e.p(b));bool cut=shape==5||shape==6;
+            const int shape=int(e.p(field(j,Equalizer::Shape)));const bool cut=shape==5||shape==6;
+            constexpr float octave=.100343f,flat=.449828f;
             float q=g0[2];bool setQ=false;
-            if(ev.mods.isCtrlDown())set(b+4,float(jlimit(0,7,int(std::lround(g0[3]-float(ev.y-downAt.y)*fine/30.f)))));
-            else if(ev.mods.isAltDown()){q=g0[2]*std::exp2(-float(ev.y-downAt.y)*fine/60.f);setQ=true;}
+            if(ev.mods.isCtrlDown())set(field(j,Equalizer::Slope),float(jlimit(0,7,int(std::lround(g0[3]-float(ev.y-downAt.y)*fine/30.f)))));
+            else if(ev.mods.isAltDown()){q=g0[2]-octave*float(ev.y-downAt.y)*fine/60.f;setQ=true;}
             else{
-                set(b+1,g0[0]*std::exp2(octaves));
-                if(shape>=4){q=g0[2]*std::exp2(ddb/6.f);setQ=true;}
-                else set(b+2,g0[1]+ddb);
+                set(field(j,Equalizer::Freq),g0[0]*std::exp2(octaves));
+                if(shape>=4){q=g0[2]+octave*ddb/6.f;setQ=true;}
+                else set(gainControl(j),g0[1]+ddb);
             }
-            if(cut&&e.p(b+4)<.5f){q=.707f;setQ=true;}
-            else if(cut&&setQ&&std::abs(std::log2(q/.707f))<.1f)q=.707f;
-            if(setQ)set(b+3,q);
+            if(cut&&e.p(field(j,Equalizer::Slope))<.5f){q=flat;setQ=true;}
+            else if(cut&&setQ&&std::abs(q-flat)<.1f*octave)q=flat;
+            if(setQ)set(field(j,Equalizer::Q),jlimit(0.f,1.f,q));
         }
     }
     float bandAt(int x)const{return 10.f*std::log10(hz(fracAt(x))/20.f);} // fractional Contour band
@@ -647,11 +660,11 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     void deleteSelected(){
         if(sel.empty())return;
         remember();
-        if(dev.id==8){for(int j:sel)set(Equalizer::base(j),0);sel.clear();hint="Filters removed";}
+        if(dev.id==8){for(int j:sel)set(field(j,Equalizer::Shape),0);sel.clear();hint="Filters removed";}
         else{
-            bool split=e.p(0)>0,copied=false;
-            if(split&&deleteStage==0)for(int j:sel){
-                int other=4+31*(1-which)+j;
+            bool copied=false;
+            if(split()&&deleteStage==0)for(int j:sel){
+                int other=Equalizer::cell(1-which,j);
                 if(std::abs(e.p(other)-e.p(gainControl(j)))>1e-4f){set(gainControl(j),e.p(other));copied=true;}
             }
             if(copied){deleteStage=1;hint="Copied the other channel. Delete again for 0 dB";}
@@ -665,9 +678,10 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(dev.id==0&&pencil){remember();band=0;penAt=downAt;drawPencil(downAt);return;}
         int h=handleAt(ev.getPosition());
         if(h<0&&dev.id==8&&std::abs(ev.y-yAt(0))<=12.f){
-            for(int i=0;i<Equalizer::bands;i++)if(!e.p(Equalizer::base(i))){
-                remember();h=i;int b=Equalizer::base(i);
-                set(b,float(addShape?addShape:shapeFor(hz(fracAt(ev.x)))));set(b+1,hz(fracAt(ev.x))/std::exp2(e.p(3)/12.f));set(b+5,e.p(0)?float(which+1):0.f);break;
+            for(int i=0;i<Equalizer::bands;i++)if(!bandShown(i)){
+                remember();h=i;const float f=hz(fracAt(ev.x));
+                set(field(i,Equalizer::Shape),float(addShape?addShape:shapeFor(f)));set(field(i,Equalizer::Freq),f/std::exp2(e.p(Equalizer::Offset)/12.f));
+                set(field(i,Equalizer::Enabled),1);setItem(field(i,Equalizer::Channel),split()?which+1:0);break;
             }
             if(h<0){hint="All bands in use";return;}
             sel={h};
@@ -882,7 +896,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(mods.isCommandDown()&&(code=='Y'||(mods.isShiftDown()&&code=='Z'))){travel(forward,back);hint="Redo";repaint();return true;}
         if(isEQ()&&(key.isKeyCode(KeyPress::deleteKey)||key.isKeyCode(KeyPress::backspaceKey))&&!sel.empty()){deleteSelected();return true;}
         if(isEQ()&&key.isKeyCode(KeyPress::escapeKey)&&!sel.empty()){sel.clear();repaint();return true;}
-        if(isEQ()&&key.isKeyCode(KeyPress::tabKey)&&e.p(0)>0){
+        if(isEQ()&&key.isKeyCode(KeyPress::tabKey)&&split()){
             which^=1;deleteStage=0;if(channel)channel->setButtonText(which?"Edit B":"Edit A");
             if(dev.id==0)choose(1+4*which);
             repaint();return true;
@@ -890,7 +904,11 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         return false;
     }
     void mouseDown(const MouseEvent& ev)override{
-        finish();closeEntry();grabKeyboardFocus();if(rackDown(ev)||keysDown(ev)||envDown(ev))return;
+        finish();closeEntry();grabKeyboardFocus();if(rackDown(ev)||keysDown(ev))return;
+#if defined(PW_ORBIT_INPUT)
+        if(dev.id==6&&!keysOpen&&!spectrum&&orbitMouse.down(*this,ev))return;
+#endif
+        if(envDown(ev))return;
         int k=find(ev.getPosition());
         if(k>=0&&dev.macro(k)&&!ev.mods.isPopupMenu())for(int i=0;i<int(current.size());i++)
             if(current[size_t(i)]==k&&ev.y<cell(i).getY()+(cell(i).getHeight()<150?34:50)){beginName(k);return;}
@@ -913,13 +931,16 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             axisDrag=ev.mods.isMiddleButtonDown()?3:axisAt(ev.getPosition());downAt=ev.getPosition();axisStart={viewLo,viewHi,viewDb};
         }else if(plot.contains(ev.getPosition())&&isEQ()&&ev.mods.isPopupMenu()&&dev.id==8){
             int j=handleAt(ev.getPosition());
-            if(j>=0){remember();set(Equalizer::base(j),0);sel.clear();}
+            if(j>=0){remember();set(field(j,Equalizer::Shape),0);sel.clear();}
             else analyzerMenu(ev.getScreenPosition());
         }else if(plot.contains(ev.getPosition())&&ev.mods.isPopupMenu()&&analyzerShown())analyzerMenu(ev.getScreenPosition());
         else if(plot.contains(ev.getPosition())&&isEQ()&&!ev.mods.isPopupMenu())graphDown(ev);
         else if(plot.contains(ev.getPosition())&&dev.id==2){remember();band=0;mouseDrag(ev);}
     }
     void mouseDrag(const MouseEvent& ev)override{
+#if defined(PW_ORBIT_INPUT)
+        if(dev.id==6&&orbitMouse.drag(*this,ev))return;
+#endif
         if(rackDrag(ev))return;
         if(envDrag>=0){envMove(ev);return;}
         if(keyHeld>=0){pressKey(keyAt(ev.getPosition()),ev.getPosition());return;}
@@ -935,7 +956,12 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             else if(dev.id==0&&pencil)drawPencil(ev.getPosition());
         }
     }
-    void mouseUp(const MouseEvent& ev)override{rackUp(ev);finish();}
+    void mouseUp(const MouseEvent& ev)override{
+#if defined(PW_ORBIT_INPUT)
+        if(dev.id==6&&orbitMouse.up(*this,ev))return;
+#endif
+        rackUp(ev);finish();
+    }
     void mouseDoubleClick(const MouseEvent& ev)override{
         if(modDouble(ev))return;
         int k=find(ev.getPosition());
@@ -952,7 +978,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(plot.contains(ev.getPosition())&&dev.id==0&&sculpt){
             brush=jlimit(.5f,8.f,brush*std::exp2(wheel.deltaY));hint="Brush size "+S(brush,1)+" bands";repaint();return;
         }
-        if(plot.contains(ev.getPosition())&&dev.id==8){int i=nearest(ev.x,ev.y);if(i>=0)k=Equalizer::base(i)+3;}
+        if(plot.contains(ev.getPosition())&&dev.id==8){int i=nearest(ev.x,ev.y);if(i>=0)k=field(i,Equalizer::Q);}
         if(k>=0){
             remember();auto& c=e.controls[k];auto* p=c.parameter;
             if(items(k).size())setItem(k,itemIndex(k)+(wheel.deltaY>0?1:-1));

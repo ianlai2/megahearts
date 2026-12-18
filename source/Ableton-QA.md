@@ -1,0 +1,119 @@
+# Ableton QA (mh-ableton-qa): INTERIM, NOT DONE
+
+Status 2026-12-18 14:20. **A first check inside Ableton Live 12.4.17 is done, for nine of the ten pairs.** It used the 13:27 build. Round 5 below comes from an offline VST3 host (pedalboard 0.9.26) and the 14:09 build. Relay is the first pair to pass my offline checks; no pair is finished.
+
+## Check in Ableton Live (13:27 build)
+
+All ten plugins appear in Live's browser under Prism Works and nine were loaded next to their reference (Orbit was not). Audio was exported from Live as 32-bit float, without normalising or dither. The dry track came back sample-identical to the input file.
+
+Residual = loudest sample of (ours minus reference), in dBFS, worst of impulse, sweep, pink noise and drums. Pass is -120 or lower. "exact" means every sample is identical.
+
+| Pair | Default, 44.1 kHz | Setting A, 44.1 kHz | 96 kHz (setting B, or default) | Result in Live |
+| --- | --- | --- | --- | --- |
+| Contour / Carve EQ | -144.5 | not set | -144.5 (default) | passes at default only; both leave the sound almost unchanged |
+| Divide / Multipass | -129.8 | -138.5 | -132.7 (B) | PASS at all three |
+| Drift / Disperser | -128.9 | -123.7 | -132.4 (B) | PASS at all three |
+| Ember / Faturator (old Ember) | -2.3 | -0.5 | -4.9 (B) | FAIL; superseded, Ember was rewritten after this build |
+| Fold / kHs Shaper Table | +6.0 | not set | +2.2 (default) | FAIL |
+| Imprint / kHs Convolver | -130.5 | not set | -130.5 (default) | passes at default only; both leave the sound almost unchanged |
+| Prism / kHs Filter Table | -12.1 | not set | -14.5 (default) | FAIL |
+| Relay / Snap Heap | exact | not set | exact (default) | passes at default only; both leave the sound unchanged |
+| Vertex / Slice EQ | -134.9 | not set | -144.5 (default) | passes at default only; both leave the sound almost unchanged |
+| Orbit / Phase Plant | not tested | not tested | not tested | silent at default; needs a saved state with a generator on |
+
+Setting A: Divide Split 2 = 0.45, Main Gain = 0.6, Main Mix = 0.7; Drift Amount = 0.9, Frequency = 0.6, Pinch = 1; Ember Drive = 0.8. Setting B: 0.3 / 0.8 / 0.25; 0.3 / 0.6 / 0.5; 0.3 (raw values 0 to 1).
+
+**Live and the offline host agree.** The same input and settings were run in both. For every pair the ours-against-reference residual in Live is the same as offline (within 0.1 dB, except Imprint, 2 to 11 dB apart but always below -130). Divide, Drift, Contour, Relay and Vertex give sample-identical files in both hosts, on both sides, at 44.1 and 96 kHz. So the offline tables are a fair stand-in for Live on effect pairs. Small host differences: our Fold (-108 dBFS or lower) and Imprint (-127 or lower), kHs Shaper Table (-104.5 at 96 kHz), and kHs Filter Table (-52 at 96 kHz, cause unknown; at 44.1 kHz it is identical).
+
+
+## Round 5 (14:09 build, offline host, not Live)
+
+| Pair | Build | Params ours/ref | Name/default/text mismatches | Latency ours/ref | Audible settings passing | Worst residual dBFS per rate (44.1 / 48 / 96) | Worst input | Audio | Overall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Contour / Carve EQ | 12-18 14:09 e3681f3ed89f | 68/5 | 68/4/5 | 0/0 | 1/1 | -144.5 / -138.5 / -138.5 | drums (default) | default only | FAIL |
+| Divide / Multipass | 12-18 14:09 c5e29bebd47d | 180/180 | 0/0/0 | 0/0 | 31/32 | -119.3 / -119.9 / -120.4 | drums (rand9) | FAIL | FAIL |
+| Drift / Disperser | 12-18 14:09 9d095edaefc1 | 6/6 | 0/0/0 | 0/0 | 19/20 | -119.6 / -119.4 / -120.0 | sweep (rand0) | FAIL | FAIL |
+| Ember / Faturator | 12-18 14:09 c9efff92a8d2 | 7/7 | 0/0/0 | 38/38 | 1/25 | -71.1 / -81.8 / -74.9 | drums (rand7) | FAIL | FAIL |
+| Fold / kHs Shaper Table | 12-18 14:09 4de3a68c6e10 | 10/10 | 0/0/0 | 3/3 | 4/23 | -77.6 / -80.9 / -75.5 | drums (rand4) | FAIL | FAIL |
+| Imprint / kHs Convolver | 12-18 14:09 aed824e1bd03 | 9/9 | 0/0/0 | 64/64 | 18/20 | -81.9 / -82.1 / -81.0 | pink (rand6) | FAIL | FAIL |
+| Orbit / Phase Plant | 12-18 14:09 9776cd2fc61b | 95/95 | 0/0/0 | 0/0 | 1/1 | exact / exact / exact | midi (default) | silent at default; see Orbit below | NOT PROVEN |
+| Prism / kHs Filter Table | 12-18 14:09 ab113716804d | 7/7 | 0/0/0 | 0/0 | 2/23 | -29.1 / -28.4 / -18.4 | drums (rand4) | FAIL | FAIL |
+| Relay / Snap Heap | 12-18 14:09 977d2784afe9 | 175/175 | 0/0/0 | 0/0 | 19/19 | -138.5 / -138.5 / -138.5 | drums (rand0) | PASS | PASS |
+| Vertex / Slice EQ | 12-18 14:09 6608a999f7a5 | 199/199 | 198/165/196 | 49/15 FAIL | 1/1 | -134.9 / -134.9 / -138.5 | pink (default) | default only | FAIL |
+
+How to read it: offline host (pedalboard), NOT Live. Build = work/b from the 14:13 REBUILD post (binaries 14:09). Four inputs (impulse, sweep, pink noise, drums) at 44.1/48/96 kHz, after 1.5 s of silence so parameter ramps finish. Orbit gets a MIDI phrase. Settings = default, up to 16 audible controls at 0 / 0.5 / 1 raw, and 12 seeded random combinations of all the continuous audible controls. "Audible settings passing" counts only settings that really change the reference's output. "Default only" means the host lists differ, so no other setting could be tested.
+
+- **Relay passes this round's host-list, latency and sound checks**, the first pair to do so. Not a full pass: the build lead's finer test (2001 points instead of 5) finds LFO Rate text wrong just below a power of ten, and the rack owner reports a -112.5 dBFS worst case in routings I do not test.
+- Divide: 31 of 32. "Aux Only", the ENV text and the split limits now match. The one fail is rand9 at -119.3 dBFS. The same text problem affects 5 of its parameters.
+- Drift: unchanged, 19 of 20 (rand0, -119.4). Amount still lacks its 33 steps; a fix is written but not in this build.
+- Ember, Fold, Prism and Imprint: no change in the settings sweep since round 4. Ember 1 of 25, Fold 4 of 23, Prism 2 of 23, Imprint 18 of 20.
+- Vertex and Contour: host lists still differ in this build. The owner reports matching lists, waiting for the next build.
+
+Orbit with sound (one generator on, saved states from mh-vqa-orbit, my own five-note phrase; Phase Plant repeats itself exactly). Residual at 44.1 / 48 / 96 kHz:
+
+| Wave | Residual dBFS | Result |
+| --- | --- | --- |
+| Sine | -128.6 / -130.1 / -130.1 | PASS |
+| Saw | -127.6 / -127.6 / -129.7 | PASS |
+| Pulse | -122.9 / -124.5 / -123.7 | PASS |
+| Triangle | -105.7 / -103.5 / -100.7 | FAIL |
+
+Filters, LFOs, unison, effects and the other generators are not tested.
+
+## Changing a control during playback (14:09 build, offline host, not Live)
+
+One control jumps during playback (pink noise, 44.1 kHz, 512-sample blocks). Residual before the jump, in the first 100 ms after it and over the next 1.4 s. Each reference repeats its own transition exactly, so the differences are real.
+
+| Pair | Round 4 | Round 5 | Still failing |
+| --- | --- | --- | --- |
+| Divide / Multipass | 45/46 | 46/46 | nothing |
+| Relay / Snap Heap | 30/30 | 30/30 | nothing |
+| Fold / kHs Shaper Table | 6/16 | 7/16 | Frame, Drive, DC Filter |
+| Drift / Disperser | 0/7 | 1/7 | Amount, Frequency, Pinch |
+| Imprint / kHs Convolver | 0/7 | 1/7 | Delay Time, Tone, Feedback |
+| Ember / Faturator | 0/11 | 0/11 | Drive to 0 is worst (-25.2 dBFS); pink noise is already at -119.6 before the change |
+| Prism / kHs Filter Table | 0/11 | 0/11 | all |
+
+Going into Bypass now matches wherever the plugin itself does. Orbit, Vertex and Contour were not part of this test.
+
+## Block sizes 64, 100 and 512 (14:09 build, offline host, not Live)
+
+The settled settings sweep and the Orbit test give the same numbers at 64 and 512 samples for every pair. Block size only matters while a control is moving, or at the very start.
+
+**Start of playback.** New plugin, one control set before the first block, no settling time, drums at 48 kHz. Only the first second is compared. Worst residual in dBFS over up to eight controls (Bypass left out):
+
+| Pair | Block 64 | Block 100 | Block 512 | Result |
+| --- | --- | --- | --- | --- |
+| Divide / Multipass | -134.9 | -134.9 | -130.5 | PASS |
+| Relay / Snap Heap | -144.5 | -138.5 | -136.5 | PASS |
+| Drift / Disperser | -131.4 | -4.1 (Frequency) | 0.0 (Frequency) | FAIL above 64 |
+| Ember / Faturator | -83.8 | -22.4 (Color) | -2.0 (Color) | FAIL; much worse above 64 |
+| Fold / kHs Shaper Table | -111.8 (Loop mode) | -4.7 (Frame) | +0.5 (Frame) | FAIL; much worse above 64 |
+| Imprint / kHs Convolver | -126.4 | -6.0 (Delay Time) | -2.1 (Delay Time) | FAIL above 64 |
+| Prism / kHs Filter Table | -42.1 (Frame) | -13.7 (Frame) | -11.2 (Mix) | FAIL; much worse above 64 |
+
+So the fault found on Ember is on five pairs. With every control at its default, block size makes no difference. The pattern fits the rule measured on Multipass and Snap Heap: the reference moves from the default to the new value across the first block, and these five of ours do not. That cause is likely but not proven. The controls were set one by one here; loading a saved state may behave differently and was not tested.
+
+**Control jump during playback**, changes passing:
+
+| Pair | Block 64 | Block 512 |
+| --- | --- | --- |
+| Divide | 46/46 | 46/46 |
+| Relay | 30/30 | 30/30 |
+| Fold | 11/16 | 7/16 |
+| Drift | 1/7 | 1/7 |
+| Imprint | 1/7 | 1/7 |
+| Ember | 0/11 | 0/11 |
+| Prism | 0/11 | 0/11 |
+
+## Bus layout
+
+Every reference effect has a MIDI (event) input. Carve EQ, Slice EQ, Snap Heap and Multipass also have a stereo "Aux #1" input, and Multipass has five stereo aux outputs. The full table, taken before the 13:23 bus change, is in the swarm log.
+
+## Still to do
+
+1. Round 6 on the next build, which should bring new Vertex and Contour, Drift's step count and the text fix.
+2. Vertex with filters switched on, through its saved state.
+3. Seen in Live: Multipass shows an "MPE" badge and Divide did not. Compare that badge on all ten pairs, and re-check the buses.
+4. In Live: automation that pushes Split 2 past Split 3 on Divide and Multipass; does Live mark the control as overridden?
+5. A final check in Live on the final build, with several settings per pair, Orbit, and 48 kHz. ABLETON-QA DONE stays unposted until then.

@@ -261,7 +261,9 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     void changeProgramName(int,const S&)override{}
     void prepareToPlay(double sr,int n)override{
         rate=sr;eng->viewRate.store(sr);eng->prepare(sr,std::max(n,1));setLatencySamples(eng->latency());
-        bypassDelay.setSize(2,eng->latency()+1);bypassDelay.clear();bypassPos=0;
+        bypassDelay.setSize(2,std::max(64,eng->latency()+1));   // room for a latency that changes later
+        bypassDelay.setSize(2,eng->latency()+1,false,false,true);bypassDelay.clear();bypassPos=0;
+        firstBlock=true;maxBlock=std::max(n,1);headMidi.ensureSize(4096);
         side.setSize(2,std::max(n,1));monoRight.setSize(1,std::max(n,1));sideActive=false;
     }
     AudioProcessorParameter* getBypassParameter()const override{return bypassParam;}
@@ -296,24 +298,49 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         }
         return Buffer(ch,2,n);
     }
-    // Dry signal at the reported latency, so switching bypass never shifts the audio.
-    // Runs in every block; with `replace` it also overwrites the output.
-    void dryPath(Buffer& b,bool replace){
+    // Bypass as measured on the references (Carve EQ, Disperser, Faturator, Multipass,
+    // Shaper Table, Slice EQ, Snap Heap):
+    // - On above 0.5; exactly 0.5 is off.
+    // - Switching on: the first of the block's ceil(n/64) segments is still processed, then
+    //   the output is the input at the reported latency. There is no crossfade, and the
+    //   delay starts empty, so `latency` samples of silence come first.
+    // - Switching off: processed from the first sample, by an engine that starts from reset.
+    bool bypassed=false,firstBlock=true;
+    int maxBlock=1;
+    MidiBuffer headMidi;
+    void dry(Buffer b){
         const int size=bypassDelay.getNumSamples();
         if(size<=1)return;   // no latency: the input already is the dry signal
         for(int i=0;i<b.getNumSamples();i++){
             const int next=(bypassPos+1)%size;
             for(int c=0;c<2;c++){
                 bypassDelay.setSample(c,bypassPos,b.getSample(c,i));
-                if(replace)b.setSample(c,i,bypassDelay.getSample(c,next));
+                b.setSample(c,i,bypassDelay.getSample(c,next));
             }
             bypassPos=next;
         }
     }
-    // JUCE calls this only for plugins without their own bypass parameter. Ours all have
-    // one, so processBlock checks it; both ways end in run().
+    void render(Buffer& b,MidiBuffer& midi,double bpm,bool bypass){
+        const int n=b.getNumSamples();
+        if(firstBlock)bypassed=bypass;
+        firstBlock=false;
+        if(!bypass){
+            if(bypassed&&!eng->reset())eng->prepare(rate.load(),maxBlock);
+            bypassed=false;eng->process(b,midi,bpm);return;
+        }
+        int head=0;
+        if(!bypassed){
+            head=n/((n+63)/64);
+            headMidi.clear();headMidi.addEvents(midi,0,head,0);
+            Buffer part(b.getArrayOfWritePointers(),2,head);
+            eng->process(part,headMidi,bpm);
+            bypassDelay.clear();bypassPos=0;bypassed=true;
+        }else eng->bypassedBlock();
+        if(head<n&&id!=6)dry(Buffer(b.getArrayOfWritePointers(),2,head,n-head)); // Orbit: already silent
+    }
+    // JUCE calls processBlockBypassed only for plugins without their own bypass parameter.
     void processBlockBypassed(Buffer& whole,MidiBuffer& midi)override{run(whole,midi,true);}
-    void processBlock(Buffer& whole,MidiBuffer& midi)override{run(whole,midi,bypassParam->getValue()>=.5f);}
+    void processBlock(Buffer& whole,MidiBuffer& midi)override{run(whole,midi,bypassParam->getValue()>.5f);}
     // Main buses: mono or stereo, aux buses: mono, stereo or not connected.
     bool isBusesLayoutSupported(const BusesLayout& b)const override{
         auto ok=[](const AudioChannelSet& c){return c==AudioChannelSet::mono()||c==AudioChannelSet::stereo();};
@@ -322,7 +349,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         return true;
     }
     void releaseResources()override{}
-    void run(Buffer& whole,MidiBuffer& midi,bool bypassed){
+    void run(Buffer& whole,MidiBuffer& midi,bool bypass){
         ScopedNoDenormals guard;
         controllers(midi);
         int n=whole.getNumSamples();
@@ -335,10 +362,11 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
             meter[slot].store(std::max(v,float(meter[slot].load()*exp(-n*4./rate.load()))));
         };
         for(int c=0;c<2;c++)peak(c,b.getMagnitude(c,0,n));
-        dryPath(b,bypassed&&id!=6);
-        // A bypassed synth keeps following its notes, but is silent.
-        if(!bypassed||id==6)eng->process(b,midi,bpm);
-        if(bypassed&&id==6)b.clear();
+        // Vertex: the Oversample setting changes the latency while running, as on the reference.
+        if(const int now=eng->latency();now!=getLatencySamples()&&now<64){
+            bypassDelay.setSize(2,now+1,false,false,true);bypassDelay.clear();bypassPos=0;setLatencySamples(now);
+        }
+        render(b,midi,bpm,bypass);
         midi.clear();
         for(int c=0;c<2;c++){
             auto* samples=b.getWritePointer(c);
@@ -409,6 +437,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         learning=-1;
         for(auto& t:slotTarget)t=-1;
         for(auto& c:ccOf)c=-1;
+        eng->stateLoading();   // nothing below returns before stateLoaded()
         state.replaceState(copy);
         k=0;
         for(auto& c:eng->controls){
@@ -431,6 +460,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         }
         if(renamed)updateHostDisplay(ChangeDetails().withParameterInfoChanged(true));
         setFile(v["sourceWav"].toString());
+        eng->stateLoaded();
         return true;
     }
     void getStateInformation(MemoryBlock& m)override{

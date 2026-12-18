@@ -138,8 +138,8 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     dot(g,cx,cy,2.8f,white);
 
     line(g,470,116.5f,722,116.5f,grid);
-    label(g,"WET DELAY",470,124,110,18,white,13,J::centredLeft,true);
-    // Width % maps to 0.1 ms per % on the delayed side (Ember.h: lag = width*1e-4*sr).
+    label(g,"WIDTH DELAY",470,124,110,18,white,13,J::centredLeft,true);
+    // Width % maps to 0.1 ms per % on the delayed side, after Mix (Ember.h).
     label(g,width==0. ? Str("Aligned") : controlText(e,2)+"   ("+Str(width>0 ? "L":"R")+" +"+Str(std::abs(width)*.1,2)+" ms)",
           560,124,162,18,accent,13,J::centredRight,true);
     for(int ch=0;ch<2;++ch) {

@@ -63,6 +63,22 @@ struct Engine {
     virtual void process(juce::AudioBuffer<float>& stereo,juce::MidiBuffer& midi,double bpm)=0;
     virtual int latency() const { return 0; }
     virtual void loadFile(juce::File) {}
+    // Called right before a state or patch changes the controls; stateLoaded() always follows,
+    // on the same thread.
+    virtual void stateLoading() {}
+    // Called after a state or patch has been applied, when every control holds its loaded
+    // value. May come from any thread while audio runs: only set an atomic flag here.
+    virtual void stateLoaded() {}
+    // Host bypass, as measured on the references: the audio state (filters, delays, envelopes,
+    // tail sleep) starts from zero when Bypass goes off, but the controls keep moving while
+    // bypassed. So a control changed during bypass is already settled, and one that changes in
+    // the block that leaves Bypass ramps from its old value.
+    // reset(): clear the audio state, keep the control motion. Called on the audio thread.
+    // Return true if done without allocating; by default the suite calls prepare() instead.
+    virtual bool reset() { return false; }
+    // One host block passed in bypass, without process(): move every control's motion to its
+    // current value (Motion::block). No audio.
+    virtual void bypassedBlock() {}
 };
 // Display text for control k, used by the editor knobs and by every visual readout,
 // so the two can never disagree. Uses the control's toText when set (the same

@@ -18,9 +18,28 @@ inline int orbitLayout(const Engine& e, int page)
         bool first=true;
         for (size_t j=0;j<k && first;++j) first=e.controls[j].group!=group;
         if (!first) continue;
-        if (seen++==page) return layouts.indexOf(group);
+        if(seen++==page){
+            if(group=="MIDI CC")return 24;
+            if(group.startsWith("Generator ")){
+                const int i=group.getTrailingIntValue()-1;
+                if(i>=3&&i<Orbit::generators)return 30+i;
+            }
+            return layouts.indexOf(group);
+        }
     }
     return -1;
+}
+inline int orbitGenerator(int page){
+    if(page>=0&&page<=2)return page;
+    return page>=33&&page<30+Orbit::generators?page-30:-1;
+}
+inline int orbitTop(const Orbit::Order& list,int selected){
+    return juce::jlimit(0,std::max(0,list.count-4),list.index(selected)-1);
+}
+inline int orbitFrom(const Orbit& o,int i){
+    int source=juce::roundToInt(o.p(o.xmod+4*i));
+    if(source==0&&i<3)source=juce::roundToInt(o.p(o.extraSource[i]));
+    return source-1;
 }
 inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, int editorPage)
 {
@@ -134,10 +153,11 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         if(table) foot(x,w,"First frame","Last frame");
         else foot(x,w,"Start   "+txt(b+1),"Length   "+txt(b+2));
     };
-    if(page<=2 && page>=0) {
-        const int b=o.osc[page], type=ip(b);
+    const int selected=orbitGenerator(page);
+    if(selected>=0){
+        const int b=o.osc[selected], type=ip(b);
         const float shape=p(b+2);
-        const S head="GEN "+S(page+1)+"   /   "+opt(b).toUpperCase();
+        const S head="GEN "+S(selected+1)+"   /   "+opt(b).toUpperCase();
         // Generator frequency for a held MIDI 60, before modulation; the DSP
         // limits it to +/-0.48 of the sample rate.
         const float f=Orbit::clip(Orbit::hz(60+120*(p(o.masterPitch)-.5f)+Orbit::clip(2*(p(o.pitchWheel)-.5f),-1,1)*p(o.bendRange)
@@ -181,16 +201,46 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             } else label(g,"Select a source to enable this generator",18,65,442,24,muted,14,centre);
         }
         line(g,479,15,479,187,grid);
-        title(498,224,"ROUTING","Output");
-        for(int i=0;i<3;++i) {
-            int idx=o.osc[i], y=51+49*i;
-            auto ink=i==page?accent:ip(idx)>0?white:muted;
-            label(g,S(i+1)+"   "+opt(idx),498,y-10,96,20,ink,13);
-            label(g,opt(idx+3),640,y-10,82,20,ink,13,right);
-            line(g,598,float(y),632,float(y),ink.withAlpha(.55f));
-            dot(g,632,float(y),2.5f,ink);
-            line(g,498,y+16.f,722,y+16.f,grid,2);
-            if(ip(idx)>0) line(g,498,y+16.f,498+112*p(idx+1),y+16.f,ink,2);
+        auto order=o.displayOrder();
+        const int top=orbitTop(order,selected);
+        label(g,"GENERATORS   "+S(order.count)+" / 32",495,7,144,23,white,13,juce::Justification::centredLeft,true);
+        g.setColour(accent.withAlpha(.14f));g.fillRoundedRectangle(650,7,72,23,4);
+        label(g,"+ ADD",650,7,72,23,order.count<32?accent:muted,13,centre,true);
+        if(!order.count)label(g,"Add a generator to begin",492,56,230,25,muted,14,centre);
+        for(int j=0;j<4&&top+j<order.count;++j){
+            int i=order.ids[top+j],idx=o.osc[i],y=34+25*j;
+            auto ink=i==selected?accent:white;
+            g.setColour(i==selected?accent.withAlpha(.16f):grid.withAlpha(.55f));
+            g.fillRoundedRectangle(494.f,float(y),228,23,3);
+            label(g,S(i+1)+"  "+opt(idx),502,y,101,23,ink,13);
+            label(g,opt(idx+3),605,y,85,23,muted,12,right);
+            label(g,"x",695,y,26,23,ink,14,centre,true);
+        }
+        const int m=o.xmod+4*selected,from=orbitFrom(o,selected);
+        const bool linked=from>=0&&from<Orbit::generators;
+        const S mod=linked?"Gen "+S(from+1)+"  /  "+opt(m+1):S("+ AUDIO MOD");
+        label(g,mod,495,137,157,22,accent,13,juce::Justification::centredLeft,true);
+        label(g,linked?S(p(m+2)*100,1)+"%":S(),650,137,72,22,white,12,right);
+        line(g,498,169,718,169,grid,4);line(g,608,163,608,175,muted);
+        if(linked){
+            float x=608+110*p(m+2);
+            line(g,608,169,x,169,accent,3);dot(g,x,169,3,white);
+        }
+        label(g,"Drag to move   /   Ctrl-drag to copy",493,179,230,18,muted,12,centre);
+    } else if(page==24){
+        title(18,704,"MIDI CC MODULATORS","Click Learn, then move a controller");
+        for(int i=0;i<Orbit::midiRows;++i){
+            int k=o.ccBase+3*i, y=53+i*39;
+            label(g,S(i+1),18,y-11,26,22,muted);
+            g.setColour(accent.withAlpha(.16f));g.fillRoundedRectangle(48,float(y-12),84,24,4);
+            label(g,"LEARN",48,y-12,84,24,accent,13,centre,true);
+            line(g,150,float(y),270,float(y),grid,4);
+            line(g,150,float(y),150+120*p(k),float(y),accent,4);
+            label(g,opt(k+1),289,y-11,163,22,white,14);
+            line(g,463,float(y),649,float(y),grid,4);
+            line(g,556,y-7.f,556,y+7.f,muted);
+            line(g,556,float(y),556+93*p(k+2),float(y),accent,4);
+            label(g,pct(p(k+2)),654,y-11,68,22,accent,13,right);
         }
     } else if(page==4) {
         envelope(18,o.env,"AMPLITUDE");
@@ -222,7 +272,7 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
     } else if(page>=7 && page<=9) {
         const int b=o.lane[page-7],filter=ip(b),drive=ip(b+4);
         const float cutoff=p(b+1), q=Orbit::clip(p(b+2),.5f,15), boost=juce::Decibels::decibelsToGain(Orbit::clip(p(b+5),0,48)), bias=p(b+6);
-        title(18,338,"LANE "+S(page-6)+"   /   "+opt(b).toUpperCase(),filter?txt(b+1):S());
+        title(18,338,(ip(b+7)?S("1"):S("2"))+"   /   "+(filter?opt(b).toUpperCase():S("+ FILTER")),filter?txt(b+1):S());
         // Frequency grid: decades, 20 Hz to 20 kHz. Level grid: 0, +/-12, +/-24, +/-36 dB.
         auto fx=[](float hz) { return 18+338*std::log10(hz/20)/3; };
         for(float hz:{20.f,50.f,100.f,200.f,500.f,1000.f,2000.f,5000.f,10000.f,20000.f}) {
@@ -269,7 +319,7 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         label(g,"10k",int(fx(10000))-20,172,40,20,muted,12.f,centre);
         label(g,"Hz",18,172,40,20,muted,12.f);
         label(g,"20k",316,172,40,20,muted,12.f,right);
-        title(384,338,"DRIVE   /   "+opt(b+4).toUpperCase(),txt(b+5));
+        title(384,338,(ip(b+7)?S("2"):S("1"))+"   /   "+(drive?opt(b+4).toUpperCase():S("+ DRIVE")),drive?txt(b+5):S());
         graph(384,338);
         line(g,384,131,722,71,muted.withAlpha(.6f));
         trace(384,338,[&](float t){ return .5f*Orbit::drive(2*t-1,drive,boost,bias); },drive?accent:muted);
@@ -337,7 +387,8 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             float depth=Orbit::clip(p(b+2),-1,1);
             auto ink=ip(b)>0?accent:muted;
             label(g,S(first+j+1),18,y-11,30,22,muted);
-            label(g,opt(b),55,y-11,90,22,ink,14);
+            const int ext=cross?orbitFrom(o,j):-1;
+            label(g,ext>=0?"Gen "+S(ext+1):opt(b),55,y-11,90,22,ext>=0?accent:ink,14);
             line(g,148,float(y),198,float(y),ink);
             line(g,193,y-4.f,198,float(y),ink);
             line(g,193,y+4.f,198,float(y),ink);
@@ -350,4 +401,255 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         }
     }
 }
-}
+
+// Panel delegates only plot events. The engine remains independent of the editor.
+#define PW_ORBIT_INPUT 1
+struct OrbitMouse {
+    using S=juce::String;
+    int moving=-1, depth=-1, depthStart=0;
+    bool copy=false;
+    int laneDrag=-1;
+    static S group(int i){return "Generator "+S(i+1);}
+    template<class P> void filter(P& p){
+        const auto& o=static_cast<const Orbit&>(p.e);
+        // Keep the original navigation compact, with unused expansion slots
+        // below the normal pages. Order changes never renumber a preset ID.
+        const auto list=o.displayOrder();
+        auto key=[&](int index){
+            auto groupName=p.pages[index];
+            if(!groupName.startsWith("Generator "))return 100;
+            const int n=groupName.getTrailingIntValue()-1;
+            const int rank=list.index(n);
+            if(rank>=0)return rank;
+            return n<3?40+n:101+n;
+        };
+        std::stable_sort(p.order.begin(),p.order.end(),[&](int a,int b){return key(a)<key(b);});
+        p.nav.repaint();
+        int i=orbitGenerator(orbitLayout(o,p.dev.page));
+        if(i<0)return;
+        p.current.clear();
+        for(int j=0;j<12;++j)p.current.push_back(o.osc[i]+j);
+    }
+    template<class P> static void select(P& p,int i){
+        auto n=p.pages.indexOf(group(i));
+        if(n>=0)p.choose(n);
+    }
+    template<class P> static void route(P& p,const Orbit& o,int to,int source){
+        if(to<3)p.set(o.extraSource[to],source>=3?float(source+1):0.f);
+        p.set(o.xmod+4*to,(to<3&&source>=3)?0.f:float(source+1));
+    }
+    template<class P> static void rank(P& p,const Orbit& o,const Orbit::Order& list){
+        for(int j=0;j<list.count;++j){
+            int k=o.rank[list.ids[j]];
+            if(o.p(k)!=j+1)p.set(k,float(j+1));
+        }
+    }
+    template<class P> static void remove(P& p,const Orbit& o,int i){
+        if(i<0||o.p(o.osc[i])==0)return;
+        p.remember();
+        auto reset=[&](int k){
+            if(p.dev.automationSlot(k))p.dev.setAutomationSlot(k,0);
+            if(p.dev.learningControl()==k)p.dev.learnMidi(-1);
+            p.dev.clearMidi(k);
+            p.set(k,o.controls[size_t(k)].initial);
+        };
+        for(int j=0;j<12;++j)reset(o.osc[i]+j);
+        for(int j=0;j<4;++j)reset(o.xmod+i*4+j);
+        if(i<3)reset(o.extraSource[i]);
+        for(int j=0;j<Orbit::generators;++j){
+            if(orbitFrom(o,j)==i)route(p,o,j,-1);
+            if(j<3&&int(o.p(o.extraSource[j]))==i+1)p.set(o.extraSource[j],0);
+        }
+        for(int j=0;j<Orbit::midiRows;++j){
+            int k=o.ccBase+3*j+1, to=int(o.p(k))-4;
+            if(to>=0&&to/5==i)p.set(k,0);
+        }
+        if(i<3)for(int j=0;j<Orbit::routes;++j){
+            int k=o.matrix+3*j,to=int(o.p(k+1))-3;
+            if(to>=0&&to/5==i){p.set(k,0);p.set(k+1,0);p.set(k+2,0);}
+        }
+        auto list=o.displayOrder();rank(p,o,list);
+        select(p,list.count?list.ids[0]:0);
+        p.hint="Removed generator "+S(i+1);p.repaint();
+    }
+    template<class P> static void insert(P& p,const Orbit& o,int type,int src,int at,int preferred=-1){
+        auto list=o.displayOrder();
+        if(list.count>=Orbit::generators){p.hint="All 32 generators are in use";return;}
+        int i=preferred>=0&&!o.p(o.osc[preferred])?preferred:0;
+        while(i<Orbit::generators&&o.p(o.osc[i])!=0)++i;
+        if(i>=Orbit::generators)return;
+        p.remember();
+        int b=o.osc[i],m=o.xmod+i*4;
+        for(int j=1;j<12;++j)p.set(b+j,src<0?o.controls[size_t(b+j)].initial:o.p(o.osc[src]+j));
+        for(int j=1;j<4;++j)p.set(m+j,src<0?o.controls[size_t(m+j)].initial:o.p(o.xmod+4*src+j));
+        int link=src>=0?orbitFrom(o,src):-1;
+        route(p,o,i,link==src&&src>=0?i:link);
+        at=juce::jlimit(0,list.count,at);
+        for(int j=list.count;j>at;--j)list.ids[j]=list.ids[j-1];
+        list.ids[at]=i;++list.count;rank(p,o,list);
+        p.set(b,float(type));select(p,i);
+        p.hint=(src<0?"Added generator ":"Copied to generator ")+S(i+1);p.repaint();
+    }
+    template<class P> static void menu(P& p,const Orbit& o,int i,juce::Point<int> where){
+        juce::PopupMenu menu;
+        menu.addItem(1,"Copy generator",o.displayOrder().count<Orbit::generators);
+        menu.addItem(2,"Remove generator");
+        menu.addItem(3,"Move to first");menu.addItem(4,"Move to last");
+        p.popup(menu,where,[&p,&o,i](int id){
+            auto list=o.displayOrder();int pos=list.index(i);
+            if(!id||pos<0)return;
+            if(id==1)insert(p,o,int(o.p(o.osc[i])),i,pos+1);
+            if(id==2)remove(p,o,i);
+            if(id==3||id==4){
+                p.remember();int dst=id==3?0:list.count-1;
+                while(pos!=dst){int j=pos+(dst>pos?1:-1);std::swap(list.ids[pos],list.ids[j]);pos=j;}
+                rank(p,o,list);select(p,i);
+            }
+        });
+    }
+    template<class P> static void modulation(P& p,const Orbit& o,int i,juce::Point<int> where){
+        juce::PopupMenu menu;
+        menu.addItem(1,"Disconnect",orbitFrom(o,i)>=0);
+        auto list=o.displayOrder();
+        for(int n=0;n<list.count;++n){
+            auto j=list.ids[n];
+            juce::PopupMenu modes;
+            const auto& names=o.controls[size_t(o.xmod+4*i+1)].options;
+            for(int k=0;k<names.size();++k)
+                modes.addItem(100+5*j+k,names[k],true,orbitFrom(o,i)==j&&int(o.p(o.xmod+4*i+1))==k);
+            menu.addSubMenu("Gen "+S(j+1)+"   "+controlText(o,o.osc[j]),modes);
+        }
+        p.popup(menu,where,[&p,&o,i](int id){
+            if(!id)return;
+            int k=o.xmod+4*i;
+            if(id==1){p.remember();route(p,o,i,-1);p.set(k+2,0);p.repaint();return;}
+            if(id<100||id>=100+5*Orbit::generators)return;
+            int source=(id-100)/5;
+            if(!o.p(o.osc[source])||!o.p(o.osc[i]))return;
+            p.remember();route(p,o,i,source);p.set(k+1,float((id-100)%5));
+            if(!o.p(k+2))p.set(k+2,.25f);
+            p.hint="Drag the signed depth bar to adjust audio modulation";p.repaint();
+        });
+    }
+    template<class P> static void module(P& p,const Orbit& o,int lane,int part,juce::Point<int> where){
+        int k=o.lane[lane]+part;
+        const auto& names=o.controls[size_t(k)].options;
+        juce::PopupMenu menu;
+        for(int j=1;j<names.size();++j)menu.addItem(j,names[j],true,int(o.p(k))==j);
+        if(o.p(k)>0){
+            menu.addSeparator();menu.addItem(20,"Remove module");
+            menu.addItem(21,part==0?"Filter first":"Drive first");
+            for(int dst=0;dst<3;++dst)if(dst!=lane){
+                bool empty=o.p(o.lane[dst]+part)==0;
+                menu.addItem(30+dst,"Copy to lane "+S(dst+1),empty);
+                menu.addItem(40+dst,"Move to lane "+S(dst+1),empty);
+            }
+        }
+        p.popup(menu,where,[&p,&o,k,lane,part](int id){
+            if(!id)return;
+            if(id>0&&id<o.controls[size_t(k)].options.size()){p.remember();p.set(k,float(id));}
+            else if(id==21){p.remember();p.set(o.lane[lane]+7,part==0?1.f:0.f);}
+            else if(id==20||(id>=30&&id<=32)||(id>=40&&id<=42)){
+                int length=part==0?4:3;
+                if(id>=30&&o.p(o.lane[id%10]+part)!=0)return;
+                p.remember();
+                if(id>=30)for(int j=length-1;j>=0;--j)p.set(o.lane[id%10]+part+j,o.p(k+j));
+                if(id==20||id>=40)for(int j=0;j<length;++j)p.set(k+j,o.controls[size_t(k+j)].initial);
+            }
+            p.repaint();
+        });
+    }
+    template<class P> bool down(P& p,const juce::MouseEvent& ev){
+        if(!p.plot.contains(ev.getPosition()))return false;
+        const auto& o=static_cast<const Orbit&>(p.e);
+        const int page=orbitLayout(o,p.dev.page),i=orbitGenerator(page);
+        int x=ev.x-p.plot.getX(),y=ev.y-p.plot.getY();
+        if(page>=7&&page<=9&&y>=5&&y<32){
+            if(ev.mods.isPopupMenu())module(p,o,page-7,x<370?0:4,ev.getScreenPosition());
+            else laneDrag=x<370?0:1;
+            return true;
+        }
+        if(page==24&&x>=48&&x<132&&y>=41){
+            int j=(y-41)/39;
+            if(j>=Orbit::midiRows||(y-41)%39>=24)return false;
+            int k=o.ccBase+3*j;
+            if(ev.mods.isPopupMenu())p.controlMenu(k,ev.getScreenPosition());
+            else p.handleMappingMenu(k,1101);
+            return true;
+        }
+        if(i<0)return false;
+        auto list=o.displayOrder();
+        if((x>=650&&x<724&&y>=6&&y<=31)||(!o.p(o.osc[i])&&x<470)){
+            if(list.count==Orbit::generators){p.hint="All 32 generators are in use";return true;}
+            juce::PopupMenu m;
+            const auto& options=o.controls[size_t(o.osc[i])].options;
+            for(int j=1;j<options.size();++j)m.addItem(j,options[j]);
+            p.popup(m,ev.getScreenPosition(),[&p,&o,i](int id){
+                if(id>0&&id<o.controls[size_t(o.osc[i])].options.size())
+                    insert(p,o,id,-1,o.displayOrder().count,i);
+            });return true;
+        }
+        if(x<494||x>724)return false;
+        if(y>=34&&y<134){
+            int pos=orbitTop(list,i)+(y-34)/25;
+            if(pos>=list.count)return false;
+            int j=list.ids[pos];
+            if(ev.mods.isPopupMenu())menu(p,o,j,ev.getScreenPosition());
+            else if(x>=695)remove(p,o,j);
+            else {moving=j;copy=ev.mods.isCommandDown()||ev.mods.isCtrlDown();}
+            return true;
+        }
+        if(y>=136&&y<160&&o.p(o.osc[i])){
+            modulation(p,o,i,ev.getScreenPosition());return true;
+        }
+        if(y>=160&&y<=180&&orbitFrom(o,i)>=0){
+            depth=o.xmod+i*4+2;depthStart=p.plot.getX()+608;
+            p.remember();p.drag=depth;o.controls[size_t(depth)].parameter->beginChangeGesture();
+            return drag(p,ev);
+        }
+        return false;
+    }
+    template<class P> bool drag(P& p,const juce::MouseEvent& ev){
+        if(depth>=0){
+            p.set(depth,juce::jlimit(-1.f,1.f,(ev.x-depthStart)/110.f));p.repaint();return true;
+        }
+        if(laneDrag>=0){p.hint="Drop over the other header to change processing order";return true;}
+        if(moving<0)return false;
+        p.hint=copy?"Drop on a generator to copy":"Drop on a generator to move";p.repaint();return true;
+    }
+    template<class P> bool up(P& p,const juce::MouseEvent& ev){
+        if(depth>=0){depth=-1;p.finish();return true;}
+        if(laneDrag>=0){
+            auto& o=static_cast<const Orbit&>(p.e);
+            int lane=orbitLayout(o,p.dev.page)-7,part=laneDrag;
+            laneDrag=-1;p.hint={};
+            if(lane<0||lane>2)return true;
+            if(!ev.mouseWasDraggedSinceMouseDown())module(p,o,lane,part*4,ev.getScreenPosition());
+            else if(p.plot.contains(ev.getPosition())&&(ev.x-p.plot.getX()<370?0:1)!=part){
+                int k=o.lane[lane]+7;p.remember();p.set(k,1-o.p(k));p.repaint();
+            }
+            return true;
+        }
+        if(moving<0)return false;
+        const auto& o=static_cast<const Orbit&>(p.e);
+        int i=moving;moving=-1;
+        auto list=o.displayOrder();int start=list.index(i),j=orbitGenerator(orbitLayout(o,p.dev.page));
+        p.hint={};
+        if(start<0||j<0)return true;
+        if(!ev.mouseWasDraggedSinceMouseDown()){select(p,i);return true;}
+        int x=ev.x-p.plot.getX(),y=ev.y-p.plot.getY();
+        if(x<490||x>725||y<32||y>136)return true;
+        int dst=juce::jlimit(0,list.count-1,orbitTop(list,j)+std::max(0,y-34)/25);
+        if(copy||ev.mods.isCommandDown()||ev.mods.isCtrlDown()){
+            insert(p,o,int(o.p(o.osc[i])),i,dst+1);return true;
+        }
+        if(start!=dst){
+            p.remember();
+            while(start!=dst){int n=start+(dst>start?1:-1);std::swap(list.ids[start],list.ids[n]);start=n;}
+            rank(p,o,list);
+        }
+        select(p,i);p.repaint();return true;
+    }
+};
+} // namespace pwvis
+

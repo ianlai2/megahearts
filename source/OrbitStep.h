@@ -4,71 +4,60 @@
 #include <cmath>
 #include <complex>
 #include <vector>
-// Band-limited step for Orbit's saw and pulse oscillators, generated in code:
-// a Kaiser-windowed sinc low-pass, converted to minimum phase, faded out over 64
-// samples and integrated. The four design parameters below were chosen by
-// fitting this design to audio measurements of the reference synth; no recorded
+// Band-limited waveform helpers for Orbit.
+//
+// The saw and pulse use a minimum-phase band-limited step, generated here when
+// the library loads: a sinc at the Nyquist frequency, 32 zero crossings each side,
+// Hann window, 256 points per sample, made minimum phase through a cepstrum padded
+// to twice its length with the spectrum floored at 1e-5, integrated (trapezoid
+// rule), and read with linear interpolation. There are no fitted numbers. The settings were found by
+// comparing designs with audio measurements of the reference synth. No recorded
 // data is stored here. See Orbit-QA.md. Positions are in output samples, so the
 // step is the same at every sample rate.
 namespace orbitstep {
-constexpr int oversample = 32, length = 64;
+constexpr int oversample = 256, length = 64;
 
 struct Step {
     static constexpr int size = length * oversample;
-    std::array<float, size + 3> table {};   // one guard point before 0, one after the end
+    std::array<float, size + 1> table {};   // one guard point at the end
     float delay = 0;                        // mean delay less the one-sample lead; keeps the saw centred
 
     Step() {
-        constexpr double halfWidth = 34.1875;   // sinc window, samples each side
-        constexpr double cutoff    = 1.00358;   // 1 = Nyquist
-        constexpr double window    = 6.33623;   // Kaiser beta of the sinc window
-        constexpr double fade      = 1.64048;   // Kaiser beta of the final fade
-        constexpr int n = 1 << 14;
+        constexpr int n = size * 2;             // the cepstrum is padded to twice the length
+        constexpr double floor = 1.0e-5;        // spectrum floor, -100 dB
         constexpr double pi = 3.14159265358979323846;
 
-        std::vector<std::complex<double>> x(n);
-        const int half = int(std::ceil(halfWidth * oversample));
-        for (int i = -half; i <= half; ++i) {
-            const double t = double(i) / oversample, r = t / halfWidth, a = pi * cutoff * t;
-            if (std::abs(r) <= 1)
-                x[size_t((i + n) % n)] = (i ? std::sin(a) / a : 1.) * bessel(window * std::sqrt(1 - r * r));
+        std::vector<std::complex<double>> x(n), roots(n / 2);
+        for (int i = 0; i < n / 2; ++i) roots[size_t(i)] = std::polar(1., -2 * pi * i / n);
+        for (int i = 0; i < size; ++i) {
+            const double t = pi * (double(i) / oversample - length / 2);
+            const double hann = .5 - .5 * std::cos(2 * pi * i / (size + 1));
+            x[size_t(i)] = (i == size / 2 ? 1. : std::sin(t) / t) * hann / oversample;
         }
-        // Minimum phase through the folded cepstrum.
-        transform(x, false);
-        const double dc = std::abs(x[0]);
-        for (auto& v : x) v = std::log(std::max(std::abs(v) / dc, 1e-8));
-        transform(x, true);
+        transform(x, roots, false);
+        for (auto& v : x) v = std::log(std::max(std::abs(v), floor));
+        transform(x, roots, true);
         for (int i = 1; i < n / 2; ++i) x[size_t(i)] *= 2;
-        for (int i = n / 2 + 1; i < n; ++i) x[size_t(i)] = 0;
-        transform(x, false);
+        for (int i = n / 2; i < n; ++i) x[size_t(i)] = 0;
+        transform(x, roots, false);
         for (auto& v : x) v = std::exp(v);
-        transform(x, true);
+        transform(x, roots, true);
 
-        std::array<double, size + 1> sum {};
-        double last = x[0].real();
-        for (int i = 1; i <= size; ++i) {
-            const double r = double(i) / size;
-            const double v = x[size_t(i)].real() * bessel(fade * std::sqrt(1 - r * r)) / bessel(fade);
-            sum[size_t(i)] = sum[size_t(i - 1)] + (last + v) / 2;
-            last = v;
+        // Integrate with the trapezoid rule and scale the final value to 1.
+        double total = 0, sum = 0, area = 0;
+        for (int i = 0; i < size; ++i) total += x[size_t(i)].real();
+        for (int i = 0; i < size; ++i) {
+            const double v = x[size_t(i)].real(), height = (sum + v / 2) / total;
+            table[size_t(i)] = float(height);
+            sum += v;
+            area += 1 - height;
         }
-        double area = 0;
-        for (int i = 0; i <= size; ++i) {
-            const double v = sum[size_t(i)] / sum[size];
-            table[size_t(i + 1)] = float(v);
-            area += (1 - v) * (i == 0 || i == size ? .5 : 1.);
-        }
-        table[size + 2] = 1;
+        table[size] = 1;
         delay = float(area / oversample - 1);
     }
 
 private:
-    static double bessel(double x) {   // modified Bessel function I0
-        double sum = 1, term = 1;
-        for (int k = 1; k < 40; ++k) { term *= (x / (2 * k)) * (x / (2 * k)); sum += term; }
-        return sum;
-    }
-    static void transform(std::vector<std::complex<double>>& a, bool inverse) {
+    static void transform(std::vector<std::complex<double>>& a, const std::vector<std::complex<double>>& roots, bool inverse) {
         const size_t n = a.size();
         for (size_t i = 1, j = 0; i < n; ++i) {
             size_t bit = n >> 1;
@@ -77,15 +66,16 @@ private:
             if (i < j) std::swap(a[i], a[j]);
         }
         for (size_t len = 2; len <= n; len <<= 1) {
-            const double angle = (inverse ? 2 : -2) * 3.14159265358979323846 / double(len);
-            for (size_t k = 0; k < len / 2; ++k) {
-                const auto w = std::polar(1., angle * double(k));
-                for (size_t i = k; i < n; i += len) {
-                    const auto u = a[i], v = a[i + len / 2] * w;
-                    a[i] = u + v;
-                    a[i + len / 2] = u - v;
+            for (size_t i = 0; i < n; i += len)
+                for (size_t k = 0; k < len / 2; ++k) {
+                    auto w = roots[k * (n / len)];
+                    if (inverse) w = std::conj(w);
+                    const auto q = a[i + k + len / 2];
+                    const std::complex<double> v(q.real() * w.real() - q.imag() * w.imag(), q.real() * w.imag() + q.imag() * w.real());
+                    const auto u = a[i + k];
+                    a[i + k] = u + v;
+                    a[i + k + len / 2] = u - v;
                 }
-            }
         }
         if (inverse) for (auto& v : a) v /= double(n);
     }
@@ -100,8 +90,26 @@ inline float at(float u) {
     if (u >= float(length)) return 1;
     const float x = u * float(oversample);
     const int i = int(x);
-    const auto& s = step.table;
-    const float t = x - float(i), a = s[size_t(i)], b = s[size_t(i+1)], c = s[size_t(i+2)], d = s[size_t(i+3)];
-    return b + t*((c - a/3 - b/2 - d/6) + t*((a + c)/2 - b + t*((d - a)/6 + (b - c)/2)));
+    const float a = step.table[size_t(i)], b = step.table[size_t(i + 1)];
+    return a + (x - float(i)) * (b - a);
+}
+
+// Band-limited triangle at `phase` (in cycles), `dt` cycles per sample: the exact
+// average of the ideal triangle over one sample, then a 15-tap half-band filter
+// at twice the sample rate. It has no delay and keeps no state. The wave is -1 at
+// phase 0 and +1 at `peak` (0..1). The five tap values were fitted to audio
+// measurements of the reference synth.
+inline float triangle(double phase, double dt, double peak = .5) {
+    constexpr double h0 = .50000786, h1 = .30870567, h3 = -.07957332, h5 = .02629618, h7 = -.00531357;
+    // Integral of the ideal wave over the current cycle (0 at both ends).
+    const auto integral = [peak](double p) {
+        p -= std::floor(p);
+        if (p < peak) return p * (p / peak - 1);
+        p -= peak;
+        return p * (1 - p / (1 - peak));
+    };
+    const auto span = [&](double x) { return integral(phase + x * dt) - integral(phase - x * dt); };
+    return float((h0 * span(.5) + (h1 - h3) * span(1) + (h3 - h5) * span(2)
+                  + (h5 - h7) * span(3) + h7 * span(4)) / dt);
 }
 }

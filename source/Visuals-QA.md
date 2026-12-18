@@ -2,6 +2,16 @@
 
 Owner: mh-vqa-ember. Checked against `Ember.h` as of 2026-12-17 23:51 (static `Ember::shape`, fitted Color pre-emphasis `Ember::color`, no DC blocker, `Engine::viewRate`, `controlText`).
 
+## Re-check after the DSP was replaced (2026-12-18)
+
+This section replaces any statement below that disagrees with it. `Ember.h` now has the measured signal path, and the sections below describe the checks made on the earlier DSP.
+
+- **Changed in Visuals.h:** the y limit scans the whole curve, because high Drive folds back and Fuzz cuts a notch. The Color panel evaluates the filter at twice the sample rate, where the processor runs it. "WET DELAY" is now "WIDTH DELAY", because Width delays the signal after Mix.
+- **Curve against `process()`:** 72 cases at Color 50 Hz (Drive 0/10/26/52/75/100, Fuzz 0/27/60/100, Mix 100/50/20), 96 kHz. 65 pass the 2.5 px limit. Every DSP point lies within 2.1 px of the stroke in all 72. The other 7 (Drive 75 and 100) have stroke pixels up to 5 px from the nearest DSP point. Six of them sit beside the narrow Fuzz notch, where the test skips samples because the resampler rings; the seventh, Drive 100 / Fuzz 0, misses at 2.57 px.
+- **Overflow:** 0 pixels over the 1440-case grid. Cached and direct paint are still identical.
+- **Color panel:** it shows the filter applied to the signal after division by its envelope. A plain level measurement with sines no longer equals it exactly, because the envelope is multiplied back in. The old "equals the DSP to 0.0000 dB" result no longer applies.
+- Screenshots: `vqa-ember-v4-*.png`. The `v3` and `panel` shots show the earlier DSP.
+
 ## How it was checked
 
 - Private harness `work/vqa-ember/` (`main.cpp`, `build.cmd`), build dir `work/b-vqa-ember`. It compiles snapshot copies of the DSP and sibling visual headers plus the live `Visuals.h`, and calls `drawVisual` into offscreen images. Modes:

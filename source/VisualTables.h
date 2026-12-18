@@ -12,16 +12,8 @@ constexpr int right = juce::Justification::centredRight;
 constexpr int left = juce::Justification::centredLeft;
 const S sep { "  /  " };
 
-// The knob's own text for a plain value. Mirrors Editor.h Panel::display()
-// so the visual and the knob can never disagree. Switch to the shared
-// controlText() once mh-build-lead exposes it.
-inline S valueText(const Engine::Control& c, float v) {
-    if (c.toText) return c.toText(v, 64);
-    if (!c.options.isEmpty()) return c.options[juce::jlimit(0, c.options.size()-1, int(v))];
-    S val(v, c.step>=1 ? 0 : c.step>=.1f || std::abs(v)>=100 ? 1 : std::abs(v)<1 ? 3 : 2);
-    return val + (c.unit.isEmpty() ? S() : " "+c.unit);
-}
-inline S knobText(const Engine& e, int k) { return valueText(e.controls[size_t(k)], e.p(k)); }
+// The knob's own text, shared with the editor so the two can never disagree.
+inline S knobText(const Engine& e, int k) { return controlText(e, k); }
 
 // Stroke the curve, then close it down to the baseline and fill (mutates p).
 inline void trace(juce::Graphics& g, juce::Path& p, juce::Colour colour, float baseline, float width=2.f) {
@@ -49,14 +41,14 @@ inline void imprint(juce::Graphics& g, const Convolver& c, juce::Colour ac, int 
     auto value = [&](int i) { return c.p(i); };
     const int model = int(value(c.model));
     const bool wav = hasWav(c);
-    // Source 0 is "File / Unity": the loaded WAV, else a unity impulse.
-    const S source = model==0 ? S(wav ? "Custom WAV" : "Unity") : knobText(c, c.model);
+    // Source 0 is "File / Unity": the loaded file, else a unity impulse.
+    const S source = model==0 ? S(wav ? "Custom file" : "Unity") : knobText(c, c.model);
     if (page==0) {
         label(g, "CONVOLUTION PATH", 18, 9, 240, 18, white, 13, left, true);
         const float wet = std::clamp(value(c.wet)*.01f, 0.f, 1.f), fb = value(c.fb);
         const auto dryInk = white.withAlpha(.2f+.55f*(1-wet));
         const auto wetInk = ac.withAlpha(.32f+.68f*wet);
-        label(g, valueText(c.controls[size_t(c.wet)], 100-value(c.wet))+" DRY", 285, 34, 160, 16,
+        label(g, hosttext::percentValue(100-value(c.wet))+" DRY", 285, 34, 160, 16,
               white.withAlpha(.5f+.4f*(1-wet)), 12, mid);
         label(g, knobText(c, c.wet)+" WET", 544, 9, 178, 18, ac, 13, right, true);
         line(g, 32, 103, 32, 55, dryInk);
@@ -74,14 +66,15 @@ inline void imprint(juce::Graphics& g, const Convolver& c, juce::Colour ac, int 
         arrow(721, 103, 1, white);
         arrow(657, 55, 1, dryInk);
         const auto loop = ac.withAlpha(.3f+.7f*std::abs(fb)*.01f);
-        line(g, 505, 103, 505, 168, loop, 1.5f);
-        line(g, 505, 168, 55, 168, loop, 1.5f);
+        // The loop closes before the tone stage.
+        line(g, 363, 103, 363, 168, loop, 1.5f);
+        line(g, 363, 168, 55, 168, loop, 1.5f);
         line(g, 55, 168, 55, 103, loop, 1.5f);
-        arrow(162, 168, -1, loop);
+        arrow(91, 168, -1, loop);
         dot(g, 55, 103, 2.5f, loop);
-        dot(g, 505, 103, 2.5f, loop);
-        g.setColour(bg); g.fillRect(183, 156, 195, 24);
-        label(g, "FEEDBACK   "+knobText(c, c.fb), 183, 156, 195, 24, fb==0 ? muted : ac, 13, mid, true);
+        dot(g, 363, 103, 2.5f, loop);
+        g.setColour(bg); g.fillRect(112, 156, 195, 24);
+        label(g, "FEEDBACK   "+knobText(c, c.fb), 112, 156, 195, 24, fb==0 ? muted : ac, 13, mid, true);
         auto stage = [&](int x, const S& title, const S& v) {
             g.setColour(bg); g.fillRoundedRectangle(float(x), 77, 123, 52, 6);
             g.setColour(wetInk.withMultipliedAlpha(.075f)); g.fillRoundedRectangle(float(x), 77, 123, 52, 6);
@@ -90,13 +83,13 @@ inline void imprint(juce::Graphics& g, const Convolver& c, juce::Colour ac, int 
             label(g, v, x+4, 99, 115, 24, white, 16, mid, true);
             arrow(float(x)-7, 103, 1, wetInk);
         };
-        stage(80, "PRE-DELAY", value(c.sync)>.5f ? knobText(c, c.steps)+" x 1/"+knobText(c, c.denom) : knobText(c, c.delay));
+        stage(80, "DELAY", c.synced() ? knobText(c, c.steps)+" x 1/"+knobText(c, c.denom) : knobText(c, c.delay));
         stage(228, "IMPULSE", source);
         stage(375, "TONE", knobText(c, c.tone));
         stage(524, "OUTPUT", knobText(c, c.trim));
         return;
     }
-    // With no WAV and source 0 the processor installs a unity impulse and
+    // With no file and source 0 the processor installs a unity impulse and
     // ignores the window, so the window is drawn inactive.
     const bool unity = model==0 && !wav;
     const float start = value(c.start)*.01f, end = std::max(start, value(c.end)*.01f);
@@ -125,7 +118,7 @@ inline void imprint(juce::Graphics& g, const Convolver& c, juce::Colour ac, int 
     for (float x : {x0, x1}) { line(g, x, 42, x, 165, ink); dot(g, x, 42, 3, ink); }
     if (unity) {
         g.setColour(bg.withAlpha(.85f)); g.fillRoundedRectangle(111, 89, 320, 30, 5);
-        label(g, "No WAV loaded: unity impulse, window unused", 111, 89, 320, 30, white, 13, mid);
+        label(g, "No file loaded: unity impulse, window unused", 111, 89, 320, 30, white, 13, mid);
     }
     line(g, 526, 15, 526, 187, grid);
     auto row = [&](int y, const S& name, int key) {
@@ -157,7 +150,7 @@ inline void bankView(juce::Graphics& g, const tablefx::Bank& bank, float scan, b
                 z = tablefx::mix(a.point(j), b.point(j), frac);
             } else {
                 // Harmonics 1..49, interpolated between bins.
-                float h = 1+i/3.f; int k = int(h); float t = h-k;
+                float h = 1+i/3.f; int k = int(h); float t = h-float(k);
                 auto mag = [&](const tablefx::Frame& fr) {
                     return tablefx::mix(std::abs(fr.bins[size_t(k)]), std::abs(fr.bins[size_t(k)+1]), t);
                 };
@@ -184,11 +177,11 @@ inline void curves(juce::Graphics& g, const tablefx::Tables& e, bool shape, juce
     // Hold one immutable snapshot across both plots, including any concurrent file change.
     const auto snapshot = e.importedBank();
     const bool useFile = key==0 && bool(snapshot) && !snapshot->empty();
-    const auto& bank = useFile ? *snapshot : e.built[key%3];
-    const S name = useFile ? S("Custom WAV") : key==0 ? S(shape ? "Silk" : "Vowels") : knobText(e, e.table);
+    const auto& bank = e.choose(snapshot);
+    const S name = key!=0 ? knobText(e, e.table) : !useFile ? S("No table") : S(e.custom.load() ? "Custom file" : "Default");
     const int frame = shape ? static_cast<const ShaperTable&>(e).frame : static_cast<const FilterTable&>(e).frame;
     const float scan = std::clamp((e.p(frame)-1)/255.f, 0.f, 1.f);
-    bankView(g, bank, scan, shape, ac, knobText(e, frame)+" / "+S(juce::roundToInt(e.controls[size_t(frame)].hi)));
+    bankView(g, bank, scan, shape, ac, knobText(e, frame)+" / 256");
     const float pos = scan*float(bank.size()-1), frac = pos-std::floor(pos);
     auto& a = bank[size_t(pos)];
     auto& b = bank[std::min(size_t(pos)+1, bank.size()-1)];
@@ -216,32 +209,29 @@ inline void curves(juce::Graphics& g, const tablefx::Tables& e, bool shape, juce
     juce::Path p;
     if (shape) {
         const auto& sh = static_cast<const ShaperTable&>(e);
-        const int mode = int(e.p(sh.edge));
         title("TRANSFER CURVE", knobText(e, sh.edge)+sep+knobText(e, sh.drive));
-        const float gain = juce::Decibels::decibelsToGain(e.p(sh.drive)), off = e.p(sh.bias)*.01f;
-        const float shift = e.p(sh.phase)/360.f, blur = e.p(sh.smooth)*tablefx::N*.005f;
+        const int mode = sh.loopMode();
+        const double gain = std::pow(10., double(e.p(sh.drive))/20.), off = double(e.p(sh.bias))*.01;
+        const double turn = double(e.p(sh.phase))/360.*tablefx::N, width = double(e.p(sh.smooth))*.01*tablefx::N;
         for (int i=0; i<=4; ++i) tick(44+113.5f*i, S(.5f*i-1.f, 1));
         level(42, "+1"); level(103, "0"); level(164, "-1");
         line(g, 44, 164, 498, 42, muted.withAlpha(.45f));
-        // Same lookup as ShaperTable::processSlice, input -1..1 across the plot.
-        // Output gain scales only the wet path, then DryWetMixer blends linearly:
-        // out = (1-mix)*x + mix*gain*z. Static curve, before the DC filter.
+        // The processor's own lookup for a steady input -1..1 across the plot; it
+        // uses the nearest frame. Static curve, before the DC filter.
         const float outGain = juce::Decibels::decibelsToGain(e.p(sh.trim));
         const bool plain = mixAmount>=1 && std::abs(outGain-1)<1e-4f;
         bool beyond = false;
         juce::Path blend;
+        ShaperTable::Curve curve;
+        curve.set(frac<.5f ? a : b);
+        curve.loop(mode, turn);
         for (int i=0; i<=908; ++i) {
             const float x = i/454.f-1;
-            float u = .5f*(1+off+gain*x);
-            if (mode==0) u = std::clamp(u, 0.f, 1.f);
-            if (mode==2) u -= std::floor(u);
-            if (mode==1) u = 1-std::abs(1-(u-2*std::floor(.5f*u)));
-            u += shift;
-            if (u>1 || u<0) u -= std::floor(u);
-            float j = std::clamp(u, 0.f, 1.f)*(tablefx::N-1);
-            float z = std::clamp(tablefx::mix(a.lookup(j, blur), b.lookup(j, blur), frac), -1.f, 1.f);
+            const double j = ShaperTable::cell(gain*double(x)+off);
+            float z = float(curve.still(j, width));
             float m = (1-mixAmount)*x+mixAmount*outGain*z;
-            beyond = beyond || std::abs(m)>1.001f;
+            beyond = beyond || std::abs(m)>1.005f;
+            z = std::clamp(z, -1.f, 1.f);
             m = std::clamp(m, -1.f, 1.f);
             if (i==0) { p.startNewSubPath(44, 103-61*z); blend.startNewSubPath(44, 103-61*m); }
             else { p.lineTo(44+.5f*i, 103-61*z); blend.lineTo(44+.5f*i, 103-61*m); }
@@ -259,50 +249,53 @@ inline void curves(juce::Graphics& g, const tablefx::Tables& e, bool shape, juce
         return;
     }
     const auto& ft = static_cast<const FilterTable&>(e);
-    const int mode = int(e.p(ft.mode));
-    const float fc = e.p(ft.cutoff), amount = e.p(ft.resonance)*.01f;
+    const int mode = ft.phaseMode();
+    const float fc = e.p(ft.cutoff);
+    const double resonance = double(e.p(ft.resonance));
     const S hz = knobText(e, ft.cutoff);
+    const auto response = FilterTable::response(bank, double(scan), resonance);
     if (mode==3) {
-        // Same tap positions as FilterTable::design() at 48 kHz; peak-normalised.
-        title("RAW TAPS AT 48 kHz", hz);
-        tick(44, "-256"); tick(271, "0"); tick(498, "256");
+        // The impulse response itself: one table cycle lasts 24 / cutoff seconds.
+        title("IMPULSE RESPONSE", hz);
+        const double ms = 24000./double(fc);
+        for (int i=0; i<=2; ++i) tick(44+227.f*float(i), hosttext::msText(ms*i/2));
         level(42, "+1"); level(103, "0"); level(164, "-1");
-        float taps[513] {}, peak = .00001f;
-        for (int j=0; j<=512; ++j) {
-            float x = (j-256)*tablefx::N*fc/(24*48000.f);
-            if (std::abs(x)>=tablefx::N*.5f) continue;
-            if (x<0) x += tablefx::N;
-            x = std::min(x, float(tablefx::N-1));
-            taps[j] = tablefx::mix(a.point(x), b.point(x), frac);
-            peak = std::max(peak, std::abs(taps[j]));
+        static const tablefx::Fft fft(tablefx::N);
+        std::array<tablefx::Z, tablefx::N> x {};
+        for (int k=1; k<tablefx::N/2; ++k) {
+            const auto v = tablefx::Z(a.bins[size_t(k)])*double(1-frac)+tablefx::Z(b.bins[size_t(k)])*double(frac);
+            const double m = std::abs(v);
+            if (m<=0) continue;
+            x[size_t(k)] = v*(response.value[size_t(k)]/m);
+            x[size_t(tablefx::N-k)] = std::conj(x[size_t(k)]);
         }
-        for (int j=0; j<=512; ++j) {
-            float y = 103-61*taps[j]/peak;
-            if (!j) p.startNewSubPath(44, y); else p.lineTo(44+454.f*j/512, y);
+        fft.run(x.data(), true);
+        const double edge = tablefx::Designer::fadeStart*std::min(1., resonance*.01);
+        double peak = 1e-9;
+        for (int j=0; j<tablefx::N; ++j) {
+            x[size_t(j)] = x[size_t(j)].real()*tablefx::Designer::fade(double(j)/tablefx::N, edge);
+            peak = std::max(peak, std::abs(x[size_t(j)].real()));
+        }
+        for (int j=0; j<tablefx::N; ++j) {
+            const float y = 103-61*float(x[size_t(j)].real()/peak), at = 44+454.f*float(j)/tablefx::N;
+            if (!j) p.startNewSubPath(at, y); else p.lineTo(at, y);
         }
         trace(g, p, ac, 103);
         quietNote();
         return;
     }
-    // Same magnitude law as FilterTable::design(): harmonic h = f * 24 / cutoff.
+    // Same magnitude law as the design: harmonic h = f * 24 / cutoff.
     title("TARGET MAGNITUDE (dB)", knobText(e, ft.mode)+sep+hz);
-    auto axis = [](float f) { return 44+454*std::log(f/20.f)/std::log(1025.f); };
+    auto axis = [](float f) { return 44+454*std::log(f/20.f)/std::log(1024.f); };
     for (int f : {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000})
         tick(axis(float(f)), f<1000 ? S(f) : S(f/1000)+"k");
     for (int d : {10, 0, -10, -20, -30, -40, -50}) level(61.f-2*d, d==10 ? S("+10") : S(d));
     auto ordinate = [&](float f) {
-        float h = f*24/fc;
-        auto sample = [&](const tablefx::Frame& fr) {
-            if (h>=tablefx::N/2) return 0.f;
-            int k = int(h);
-            return std::abs(fr.bins[size_t(k)]+(h-k)*(fr.bins[size_t(k)+1]-fr.bins[size_t(k)]));
-        };
-        float mag = tablefx::mix(sample(a), sample(b), frac);
-        float v = std::clamp(std::pow(std::max(.006f, 1.65f*mag), amount), .001f, 3.f);
-        return std::min(166.f, 61-40*std::log10(v));
+        const float db = 20*std::log10(std::max(1e-5f, float(response.at(double(f)*24/double(fc)))));
+        return std::clamp(61-2*db, 36.f, 166.f);
     };
     p.startNewSubPath(44, ordinate(20));
-    for (int i=1; i<=908; ++i) p.lineTo(44+.5f*i, ordinate(20*std::pow(1025.f, i/908.f)));
+    for (int i=1; i<=908; ++i) p.lineTo(44+.5f*i, ordinate(20*std::pow(1024.f, i/908.f)));
     trace(g, p, ac, 166);
     line(g, axis(fc), 39, axis(fc), 166, white.withAlpha(.6f));
     dot(g, axis(fc), ordinate(fc), 4, white);

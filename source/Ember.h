@@ -93,7 +93,7 @@ struct Ember : Engine {
 
     // Halfband resampler, 15 taps, used both ways: one half of the odd taps, scaled for unity
     // DC gain. The pair delays by 7 samples and the limiter looks ahead 31: 38 in total.
-    static constexpr int kLatency=38,kAhead=31,kDry=64,kLook=64,kBlock=64,kRamp=63;
+    static constexpr int kLatency=38,kDry=64,kLook=64,kBlock=64,kRamp=63;
     static constexpr double kOddSum=2.*(.307699244-.076105969+.023211135-.005239187);
     static constexpr double kOdd[4]={.307699244/kOddSum,-.076105969/kOddSum,.023211135/kOddSum,-.005239187/kOddSum};
     // The downsampler keeps the unscaled ratio between its centre tap and its odd taps.
@@ -104,7 +104,11 @@ struct Ember : Engine {
     struct Lane {
         double in[8]{},evens[8]{},odds[8]{},look[kLook]{},before=0;
         float env=0;
-        Section tone;
+        double x1=0,x2=0,y1=0,y2=0;        // Color filter, direct form 1 (it matters while Color moves)
+        double tone(double x,const Coeff& f){
+            const double y=f.a*x+f.b*x1+f.c*x2-f.d*y1-f.e*y2;
+            x2=x1;x1=x;y2=y1;y1=y;return y;
+        }
     };
     Lane lane[2];
     double sr=48000;
@@ -120,7 +124,12 @@ struct Ember : Engine {
         for(int k=0;k<5;k++)last[k]=target(k);
         delay.setSize(2,int(sr*.011)+4);delay.clear();dry.setSize(2,kDry);dry.clear();
         envRelease=float(std::exp(-1./(.010*2.*sr)));                  // 10 ms
-        limitRelease=float(1.-std::pow(.5,1./(.010*2.*sr)));          // 10 ms half-life
+        // 10 ms half-life. The reference's own constant rounds one float step away from the exact
+        // value at 48 and 96 kHz (measured); other rates use the exact one.
+        float keep=float(std::pow(.5,1./(.010*2.*sr)));
+        if(sr==48000.)keep=std::nextafter(keep,0.f);
+        if(sr==96000.)keep=std::nextafter(keep,1.f);
+        limitRelease=1.f-keep;
         for(int k=0;k<=kRamp;k++){const double t=double(k)/kRamp;ramp[k]=t*t*(3.-2.*t);}
         curves();   // build the tables off the audio thread
         for(auto& l:lane)l={};
@@ -131,18 +140,23 @@ struct Ember : Engine {
     }
     // Controls glide linearly over each host block, Color in its normalised (knob) range.
     double target(int k) const { return k==3?std::sqrt(std::clamp((p(3)-50.)/1950.,0.,1.)):p(k)*(k==2?1.:.01); }
+    Coeff toneAt(double knob) const {
+        const auto fit=color(50.+1950.*knob*knob);
+        auto f=Coeff::make(1,fit.hz,fit.q,fit.db,2.*sr);
+        f.a*=fit.trim;f.b*=fit.trim;f.c*=fit.trim;
+        return f;
+    }
     // Envelope: instant attack, one-pole release toward |v|, in single precision.
     float follow(float& env,float a) const noexcept { env=a>env?a:a+envRelease*(env-a);return env; }
 
     // One step at the 2x rate for both channels: shape, feed the limiter, return its output.
-    void step(const double* v,double* out,double drive,double fuzz,const Coeff& co,bool coloured,double trim,bool follows){
+    void step(const double* v,double* out,double drive,double fuzz,const Coeff& co,bool follows){
         lookAt=(lookAt+1)&(kLook-1);
         double peak=0;
         for(int c=0;c<2;c++){
             Lane& l=lane[c];
             const double env=follows?follow(l.env,float(std::abs(v[c]))):l.env;
-            double u=env>1.e-30?v[c]/env:0.;
-            if(coloured)u=trim*l.tone.tick(u,co);
+            const double u=l.tone(env>1.e-30?v[c]/env:0.,co);
             const double f=saturate(u,drive);
             const double w=env*(f-(fuzz>0?fuzz*pulse(f,l.before):0.));
             l.before=f;l.look[lookAt]=w;
@@ -160,18 +174,20 @@ struct Ember : Engine {
     void process(Buffer& buf,juce::MidiBuffer&,double) override{
         const int total=buf.getNumSamples();
         if(total<1)return;
-        double slope[5];
-        for(int k=0;k<5;k++)slope[k]=(target(k)-last[k])/total;
+        double now[5],slope[5];   // read each control once: the editor or host may move it meanwhile
+        for(int k=0;k<5;k++){now[k]=target(k);slope[k]=(now[k]-last[k])/total;}
         for(int start=0;start<total;start+=kBlock)
             block(buf,start,std::min(kBlock,total-start),slope);
-        for(int k=0;k<5;k++)last[k]=target(k);
+        for(int k=0;k<5;k++)last[k]=now[k];
     }
     void block(Buffer& buf,int start,int n,const double* slope){
         auto glide=[&](int k,double i){return last[k]+slope[k]*(start+i);};
-        const double knob=glide(3,0);
-        const auto fit=color(50.+1950.*knob*knob);
-        const bool coloured=fit.db>0;
-        const auto co=Coeff::make(1,fit.hz,fit.q,fit.db,2.*sr);
+        // Color coefficients glide linearly from the start to the end of each sub-block.
+        const Coeff from=toneAt(glide(3,0)),to=toneAt(glide(3,n));
+        auto blend=[&](double t){
+            auto mix=[t](double a,double b){return a+(b-a)*t;};
+            return Coeff{mix(from.a,to.a),mix(from.b,to.b),mix(from.c,to.c),mix(from.d,to.d),mix(from.e,to.e)};
+        };
         const int size=delay.getNumSamples();
         const float inPeak=TailSleep::peak(buf,start,n);
         const bool asleep=inPeak<kFloor&&quiet>=quietNeeded;
@@ -181,7 +197,8 @@ struct Ember : Engine {
             double even[2],odd[2],a[2],b[2];
             for(int c=0;c<2;c++){
                 Lane& l=lane[c];
-                const float x=buf.getSample(c,start+i);
+                float x=buf.getSample(c,start+i);
+                if(!std::isfinite(x))x=0;   // a NaN or infinity would stay in the filter state
                 dry.setSample(c,dryPos,x);
                 for(int k=7;k>0;k--)l.in[k]=l.in[k-1];
                 l.in[0]=x;
@@ -192,8 +209,8 @@ struct Ember : Engine {
             }
             // While asleep the reference advances its envelope by n instead of 2n steps.
             const bool follows=!asleep;
-            step(even,a,drive,fuzz,co,coloured,fit.trim,true);
-            step(odd,b,glide(0,i+.5),glide(1,i+.5),co,coloured,fit.trim,follows);
+            step(even,a,drive,fuzz,blend(double(i)/n),true);
+            step(odd,b,glide(0,i+.5),glide(1,i+.5),blend((i+.5)/n),follows);
             for(int c=0;c<2;c++){
                 Lane& l=lane[c];
                 for(int k=7;k>0;k--){l.evens[k]=l.evens[k-1];l.odds[k]=l.odds[k-1];}
@@ -204,11 +221,12 @@ struct Ember : Engine {
                 // Mix first; Width then delays the whole mixed signal of one side.
                 const double clean=dry.getSample(c,(dryPos+kDry-kLatency)%kDry);
                 const float mixed=float(clean+mix*(out-clean));
-                outPeak=std::max(outPeak,std::abs(mixed));
                 delay.setSample(c,pos,mixed);
                 // The lag is a whole number of samples, 0.1 ms per %.
                 const int lag=int(std::floor(std::max(0.,c?-width:width)*.0001*sr+.5));
-                buf.setSample(c,start+i,asleep?0.f:delay.getSample(c,(pos+size-lag)%size));
+                const float y=delay.getSample(c,(pos+size-lag)%size);
+                outPeak=std::max(outPeak,std::abs(y));
+                buf.setSample(c,start+i,y);
             }
             pos=(pos+1)%size;dryPos=(dryPos+1)%kDry;
         }

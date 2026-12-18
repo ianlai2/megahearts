@@ -2,6 +2,7 @@
 #include "Engine.h"
 #include "HostText.h"
 #include "Filters.h" // pw::TailSleep
+#include "Motion.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -285,26 +286,8 @@ struct Rack final : Engine
         }
     };
 
-    // Control motion, measured on both references: the normalised value moves
-    // linearly across one whole host block, sampled at the ends of ceil(N/64)
-    // (nearly) equal segments; the resulting coefficients are interpolated linearly inside
-    // each segment. After prepare() the first segment starts at its end value.
-    struct Motion
-    {
-        float from=0, to=0;
-        bool known=false;
-        void block(float target) { from=known?to:target; to=target; known=true; }
-        float at(int j,int n) const { return from==to || j>=n ? to : float(double(from)+(double(to)-double(from))*j/n); }
-        bool moving() const { return from!=to; }
-    };
-    template<class T> struct RampT
-    {
-        T a=0, b=0, d=0;
-        void to(T target,int length,bool snap) { a=snap?target:b; b=target; d=(b-a)/T(length); }
-        T at(int i) const { return a+d*T(i); }
-        bool active() const { return a!=0 || b!=0; }
-    };
-    using Ramp=RampT<float>;
+    using Motion=pw::Motion;
+    using Ramp=pw::Ramp;
 
     // One lane: three effect slots, then gain and pan. Host controls mirror the
     // reference lane parameters; the rest is hidden internal state.
@@ -415,7 +398,7 @@ struct Rack final : Engine
     float sr=48000.f, inputLevel=1.f;
     Motion masterMotion, blendMotion, splitMotion[4];
     Ramp outputLevel, masterMix;
-    RampT<double> cutoff[4];
+    pw::RampT<double> cutoff[4];
     // Sample rate for the editor visual; written in prepare(), read relaxed from paint().
     std::atomic<float> viewRate{48000.f};
     bool solo=false, bandSolo=false, preSolo=false, firstUpdate=true, average=false, protection=false, silent=false;
@@ -482,8 +465,8 @@ struct Rack final : Engine
                 c.fromText=[](const S& t){ return float(parseHzValue(t)); };
                 c.toNorm=[](float hz){ return float(std::log(double(hz)/60.)/std::log(200.)); };
                 c.fromNorm=[](float t){ return float(splitHz(double(t))); };
-                c.normText=[this,i](double t,int){ return hzText(splitHz(double(effectiveSplit(i,float(t))))); };
-                c.toText=[this,i](float hz,int){ return hzText(splitHz(double(effectiveSplit(i,splitNorm(hz))))); };
+                c.normText=[this,i](double t,int){ return hzText(splitHz(double(shownSplit(i,float(t))))); };
+                c.toText=[this,i](float hz,int){ return hzText(splitHz(double(shownSplit(i,splitNorm(hz))))); };
             }
             for (int k=1;k<=7;++k) addLane(k);
             addMacros(); addModulators(); addBypass();
@@ -560,7 +543,7 @@ struct Rack final : Engine
     static constexpr float splitGap=.014f;
     static float splitNorm(float hz) { return float(std::log(double(hz)/60.)/std::log(200.)); }
     bool bandOn(int b) const { return p(lanes[b].status)>.5f; }
-    float effNorm[4]{-1.f,-1.f,-1.f,-1.f}, ownNorm[4]{-2.f,-2.f,-2.f,-2.f};
+    float effNorm[4]{-1.f,-1.f,-1.f,-1.f}, ownNorm[4]{-2.f,-2.f,-2.f,-2.f}, askedNorm[4]{-2.f,-2.f,-2.f,-2.f};
     float neighbourBound(int s,bool upper) const
     {
         int list[5], n=0;
@@ -577,6 +560,14 @@ struct Rack final : Engine
         if (!bands) return own;
         return std::max(neighbourBound(s,false),std::min(own,neighbourBound(s,true)));
     }
+    // Value to show for a knob position: the current position shows the value in
+    // use (a stopped split stays put when its neighbour moves away, as measured);
+    // any other position shows where the split would stop.
+    float shownSplit(int s,float own) const
+    {
+        const bool current=std::abs(own-ownNorm[s])<=1e-6f || std::abs(own-askedNorm[s])<=1e-6f;
+        return effNorm[s]>=0.f && current ? effNorm[s] : effectiveSplit(s,own);
+    }
     void trackSplits()
     {
         bool first=effNorm[0]<0.f;
@@ -586,18 +577,47 @@ struct Rack final : Engine
             if (first || std::abs(own-ownNorm[s])>1e-6f) { ownNorm[s]=own; effNorm[s]=effectiveSplit(s,own); }
         }
     }
-    // The clamp happens when a split is set (host or editor), in that order.
-    struct SplitWatch final : juce::AudioProcessorParameter::Listener
+    // The clamp happens when a split is set (host or editor), in that order. The
+    // reference moves the stored value too, so a saved project restores to the
+    // stopped position and the host reads it back.
+    struct SplitWatch final : juce::AudioProcessorParameter::Listener, juce::AsyncUpdater
     {
         Rack* rack=nullptr; int s=0;
+        ~SplitWatch() override { cancelPendingUpdate(); }
         void parameterValueChanged(int,float norm) override
         {
-            if (rack->effNorm[0]<0.f) return;
-            rack->ownNorm[s]=norm;
-            rack->effNorm[s]=rack->effectiveSplit(s,norm);
+            if (rack->restoring || rack->effNorm[0]<0.f) return;
+            // Hosts send a value twice (controller, then audio queue). A repeat of
+            // a request that was already stopped must not stop somewhere else.
+            const bool repeat=std::abs(norm-rack->askedNorm[s])<=1e-6f;
+            const float used=repeat ? rack->effNorm[s] : rack->effectiveSplit(s,norm);
+            rack->effNorm[s]=rack->ownNorm[s]=used;
+            if (std::abs(used-norm)<=1e-6f) { if (!writing) rack->askedNorm[s]=-2.f; return; }
+            rack->askedNorm[s]=norm;
+            writing=true;
+            store();
+            writing=false;
+            rack->effNorm[s]=rack->ownNorm[s]=used;
+            triggerAsyncUpdate(); // the wrapper hides the nested change from the host
         }
+        void store() { rack->at(rack->crossover[s]).parameter->setValueNotifyingHost(rack->effNorm[s]); }
+        void handleAsyncUpdate() override { const float asked=rack->askedNorm[s]; writing=true; store(); writing=false; rack->askedNorm[s]=asked; }
         void parameterGestureChanged(int,bool) override {}
+        std::atomic<bool> writing{false};
     } splitWatch[4];
+    // Called by the processor around a state load. Saved splits are already apart,
+    // so they are taken as they are, in any order; the ramps start at the loaded
+    // values, as in the reference.
+    bool restoring=false;
+    void stateLoading() { restoring=true; }
+    void stateLoaded()
+    {
+        restoring=false;
+        for (float& a:askedNorm) a=-2.f;
+        if (bands) { effNorm[0]=-1.f; trackSplits(); }
+        jumpPending.store(true);
+    }
+    std::atomic<bool> jumpPending{false};
     bool watching=false;
     // Effective crossover frequency of split s (0-based), for DSP and visuals.
     float splitFrequency(int s) const { return float(hosttext::splitHz(double(effNorm[s]<0.f ? effectiveSplit(s,splitNorm(p(crossover[s]))) : effNorm[s]))); }
@@ -693,6 +713,12 @@ struct Rack final : Engine
     // Called once per host block: new targets for the controls that ramp.
     void beginBlock()
     {
+        if (jumpPending.exchange(false)) {
+            for (auto& lane:lanes) lane.gain.known=lane.pan.known=lane.mix.known=lane.post.known=false;
+            masterMotion.known=blendMotion.known=false;
+            for (auto& m:splitMotion) m.known=false;
+            snapNext=true;
+        }
         for (auto& lane:lanes) {
             lane.gain.block(p(lane.gainId)); lane.pan.block(p(lane.panId));
             lane.mix.block(p(lane.mixId));   lane.post.block(p(lane.postId));
@@ -788,7 +814,7 @@ struct Rack final : Engine
         }
         if (count>0) parts[count-1]=residual;
         const float mix=masterMix.at(n), level=outputLevel.at(n);
-        if (preSolo && !bandSolo) return x*(1.f-mix)+preOut*(mix*level);
+        if (preSolo && !bandSolo) return x*(1.f-mix)+preOut*(silent ? 0.f : mix*level);
         PairD sends{}, direct{};
         for(int i=0;i<count;++i) {
             auto& lane=lanes[active[i]];
@@ -799,7 +825,7 @@ struct Rack final : Engine
             direct=direct+y*(1.-send);
         }
         const PairD wet=(post.on ? PairD(post.tick(sends.f(),n)*post.weight.at(n)) : sends)+direct;
-        const double m=mix, gm=double(mix)*double(level);
+        const double m=mix, gm=silent ? 0. : double(mix)*double(level); // Aux Only keeps the dry part
         return (dry*(1.-m)+wet*gm).f();
     }
     // Snap Heap-style: lanes in series; adjacent parallel links form groups that
@@ -833,11 +859,8 @@ struct Rack final : Engine
         // ceil(N/64) equal segments per host block, with the references' tail
         // sleep: exact zeros once input and output stay below 2^-20.
         const int total=audio.getNumSamples();
-        const int segments=(total+pw::TailSleep::block-1)/pw::TailSleep::block;
         beginBlock();
-        for(int j=1;j<=segments;++j) {
-            const int sub=int(std::int64_t(total)*(j-1)/segments);
-            const int len=int(std::int64_t(total)*j/segments)-sub;
+        pw::segments(total,[&](int sub,int len) {
             const float inPeak=pw::TailSleep::peak(audio,sub,len);
             const bool asleep=sleep.skip(audio,sub,len);
             for(int start=sub;start<sub+len;start+=16) {
@@ -851,13 +874,12 @@ struct Rack final : Engine
                     for(auto& d:detector) d.tick(in);
                     auto out=bands?multiband(in,i-sub):series(in,i-sub);
                     if(protection) out={std::tanh(out.l),std::tanh(out.r)};
-                    if(silent) out={};
                     l[i]=out.l;
                     r[i]=out.r;
                 }
             }
             if (!asleep && sleep.after(inPeak,audio,sub,len)) clearTails();
-        }
+        });
     }
     pw::TailSleep sleep;
     void clearTails()

@@ -259,24 +259,47 @@ int main()
             q->setPlayConfigDetails(2, 2, 48000, 256); q->prepareToPlay(48000, 256);
             juce::Random set(5), r(6);
             for (auto* x : q->getParameters()) if (x != q->getBypassParameter() && !x->isBoolean()) x->setValueNotifyingHost(.2f + .6f * set.nextFloat());
+            { juce::AudioBuffer<float> quiet(2, 256); quiet.clear(); juce::MidiBuffer none; q->processBlock(quiet, none); q->prepareToPlay(48000, 256); }   // settle the controls
             q->getBypassParameter()->setValueNotifyingHost(1.f);
             const int lat = q->getLatencySamples();
             std::vector<float> in, got; float wet = 0;
             for (int b = 0; b < 40; ++b) {
-                if (b == 20) q->getBypassParameter()->setValueNotifyingHost(0.f);
+                if (b == 20) q->getBypassParameter()->setValueNotifyingHost(.5f);   // exactly 0.5 is off, as in the references
                 if (b == 22) q->getBypassParameter()->setValueNotifyingHost(1.f);
                 juce::AudioBuffer<float> buf(2, 256); juce::MidiBuffer midi;
                 for (int i = 0; i < 256; ++i) { float x = r.nextFloat() * .2f - .1f; buf.setSample(0, i, x); buf.setSample(1, i, -x); in.push_back(x); }
                 q->processBlock(buf, midi);
                 for (int i = 0; i < 256; ++i) got.push_back(buf.getSample(0, i));
             }
-            bool same = true;
-            for (int i = lat; i < int(in.size()); ++i) {
-                const int b = i / 256; const bool dry = b < 20 || b >= 22;
-                if (dry) same &= got[size_t(i)] == in[size_t(i - lat)]; else wet = std::max(wet, std::abs(got[size_t(i)] - in[size_t(i - lat)]));
+            // Blocks 0-19 dry, 20-21 processed, 22: first 64 of 256 samples processed, then the
+            // dry signal restarts with `lat` zeros. Processed audio equals a fresh instance.
+            auto freshOne = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
+            freshOne->setPlayConfigDetails(2, 2, 48000, 256); freshOne->prepareToPlay(48000, 256);   // before the settings: Divide limits its splits in the order they move
+            juce::Random again(5);
+            for (auto* x : freshOne->getParameters()) if (x != freshOne->getBypassParameter() && !x->isBoolean()) x->setValueNotifyingHost(.2f + .6f * again.nextFloat());
+            { juce::AudioBuffer<float> quiet(2, 256); quiet.clear(); juce::MidiBuffer none; freshOne->processBlock(quiet, none); freshOne->prepareToPlay(48000, 256); }   // settle the controls
+            std::vector<float> clean;
+            for (int b = 20; b < 23; ++b) {
+                const int len = b < 22 ? 256 : 64;
+                juce::AudioBuffer<float> buf(2, len); juce::MidiBuffer midi;
+                for (int i = 0; i < len; ++i) { buf.setSample(0, i, in[size_t(b * 256 + i)]); buf.setSample(1, i, -in[size_t(b * 256 + i)]); }
+                freshOne->processBlock(buf, midi);
+                for (int i = 0; i < len; ++i) clean.push_back(buf.getSample(0, i));
+            }
+            bool same = true, restart = true;
+            const int on = 22 * 256 + 64;
+            for (int i = 0; i < int(in.size()); ++i) {
+                if (i < 20 * 256) same &= got[size_t(i)] == (i < lat ? 0.f : in[size_t(i - lat)]);
+                else if (i < on) { const float c = clean[size_t(i - 20 * 256)]; restart &= got[size_t(i)] == c; wet = std::max(wet, std::abs(c - in[size_t(i - lat)])); }
+                else same &= got[size_t(i)] == (i < on + lat ? 0.f : in[size_t(i - lat)]);
             }
             if (!same || wet <= 1e-4f) std::cout << "      same " << same << ", wet difference " << wet << "\n";
-            check(same && wet > 1e-4f, n + "Bypass parameter returns the input at the reported latency (" + String(lat) + "), no gap after switching");
+            check(same && wet > 1e-4f, n + "Bypass gives the input at the reported latency (" + String(lat) + "), switched as on the references");
+            check(restart, n + "leaving Bypass equals a fresh instance");
+            const double t0 = juce::Time::getMillisecondCounterHiRes();
+            q->getBypassParameter()->setValueNotifyingHost(0.f);
+            { juce::AudioBuffer<float> buf(2, 256); buf.clear(); juce::MidiBuffer midi; q->processBlock(buf, midi); }
+            std::cout << "      " << n << "first block after Bypass took " << String(juce::Time::getMillisecondCounterHiRes() - t0, 2) << " ms\n";
         }
         auto monoIn = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
         auto ml = monoIn->getBusesLayout(); ml.inputBuses.getReference(0) = Set::mono();

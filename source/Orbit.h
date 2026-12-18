@@ -6,21 +6,44 @@
 #include <cmath>
 #include <algorithm>
 
-// Orbit: three independent generators per voice, delayed cross-modulation,
+// Orbit: up to 32 independently ordered generators per voice, delayed cross-modulation,
 // three stereo buses. Parameters are sampled once at each block boundary.
 struct Orbit final : Engine
 {
     using Str = juce::String;
     static constexpr int poly = 64, stacks = 7, routes = 12, slots = 64;
     static constexpr float tau = 6.283185307179586f;
-    int osc[3], xmod, env, lfo, voice, sample, lane[3], macro, matrix, wheels, switches, automation;
+    static constexpr int generators=32, controlsMax=800, midiRows=4;
+    int rank[generators]{}, extraSource[3]{}, ccBase=0;
+    int playing[generators]{}, playingCount=0, lastType[generators]{};
+    // IDs stay with the physical slot. Sorting the rank controls leaves the
+    // patch IDs, automation bindings and modulation links attached to it.
+    struct Order {
+        std::array<int,generators> ids{};
+        int count=0;
+        int index(int k)const { for(int i=0;i<count;++i)if(ids[i]==k)return i; return -1; }
+    };
+    template<class Read> Order ordered(Read value) const {
+        Order list;
+        for(int i=0;i<generators;++i){
+            if(value(osc[i])<.5f)continue;
+            int j=list.count++;
+            while(j>0 && value(rank[list.ids[j-1]])>value(rank[i])){
+                list.ids[j]=list.ids[j-1];--j;
+            }
+            list.ids[j]=i;
+        }
+        return list;
+    }
+    Order displayOrder()const{return ordered([this](int i){return p(i);});}
+    int osc[generators], xmod, env, lfo, voice, sample, lane[3], macro, matrix, wheels, switches, automation;
     // Host surface (Phase Plant order) and the remaining named controls.
     int bypassId, laneGain[3], laneMix[3], pitchWheel, modWheel, masterPitch, polyphony, monoMode,
         glideOn, glideMode, glideTime, masterGain, mute[3], solo[3], bendRange, velocitySens;
-    bool noRamp[256]{};
+    bool noRamp[controlsMax]{};
     bool soloActive=false;
-    float val[256]{}, goal[256]{}, ramp[256]{};
-    int remaining[256]{};
+    float val[controlsMax]{}, goal[controlsMax]{}, ramp[controlsMax]{};
+    int remaining[controlsMax]{};
     bool firstBlock=true;
     float sr = 48000, glide = 1, rootHz = 261.6256f;
     static float clip(float a, float l=0.f, float h=1.f) { return std::clamp(a,l,h); }
@@ -35,8 +58,7 @@ struct Orbit final : Engine
     Orbit()
     {
         using namespace hosttext;
-        // 1. Host parameters, identical to the reference list (93 here, plus the
-        //    suite's trailing MIDI parameter; Bypass is first, as in the reference).
+        // 1. Host parameters, kept independent of the generator bank.
         bypassId=flag(*this,"Voice","Bypass","Bypass","Off","On");
         at(bypassId).bypass=true;
         at(bypassId).normText=[](double v,int){ return S(v>.5?"On":"Off"); };
@@ -73,13 +95,13 @@ struct Orbit final : Engine
 
         // 2. Instrument controls that the reference keeps in its preset state:
         //    hidden from the host, saved in our state, editable in the editor.
-        for (int i=0; i<3; ++i) {
+        auto generator=[&](int i){
             Str g = Str("Generator ")+Str(i+1);
             // Silent by default, like the reference's empty patch.
             osc[i]=choice(g,"Source",{"Off","Sine","Triangle","Saw","Pulse","Morph","Wavetable","Noise","Steps","Sample","Granular"},0);
             add(g,"Level",0,2,1);
             add(g,"Shape",0,1,.5f);
-            choice(g,"Output",{"Lane 1","Lane 2","Lane 3","Master","Mod only"},i);
+            choice(g,"Output",{"Lane 1","Lane 2","Lane 3","Master","Mod only"},i<3?i:0);
             add(g,"Pitch",-48,48,0,1,"st");
             add(g,"Fine",-100,100,0,.1f,"ct");
             add(g,"Harmonic",0,16,1);
@@ -88,14 +110,19 @@ struct Orbit final : Engine
             add(g,"Detune",0,100,10,.1f,"ct");
             add(g,"Spread",0,1,.7f);
             add(g,"Pan",-1,1,0);
-        }
-        for (int i=0; i<3; ++i) {
-            auto tag=Str(i+1)+" ";
-            auto first=choice("Cross mod",tag+"From",{"None","Gen 1","Gen 2","Gen 3"});
+        };
+        for(int i=0;i<3;++i)generator(i);
+        juce::StringArray genNames{"None"};
+        for(int j=0;j<generators;++j)genNames.add("Gen "+Str(j+1));
+        for (int i=0; i<generators; ++i) {
+            const Str group=i<3?Str("Cross mod"):"Generator "+Str(i+1);
+            auto tag=i<3?Str(i+1)+" ":Str("Mod ");
+            // Preserve the normalised scale of the three legacy From choices.
+            auto first=choice(group,tag+"From",i<3?juce::StringArray{"None","Gen 1","Gen 2","Gen 3"}:genNames);
             if (!i) xmod=first;
-            choice("Cross mod",tag+"Mode",{"Phase","Linear FM","Exp FM","Ring","Shape"});
-            add("Cross mod",tag+"Amount",-1,1,0);
-            add("Cross mod",tag+"Phase rnd",0,1,0);
+            choice(group,tag+"Mode",{"Phase","Linear FM","Exp FM","Ring","Shape"});
+            add(group,tag+"Amount",-1,1,0);
+            add(group,tag+"Phase rnd",0,1,0);
         }
         for (int i=0; i<2; ++i) {
             Str t=i?"Mod ":"Amp ";
@@ -151,6 +178,24 @@ struct Orbit final : Engine
                "2 Pitch","2 Level","2 Pan","2 Shape","2 Xmod","3 Pitch","3 Level","3 Pan","3 Shape","3 Xmod",
                "1 Cutoff","1 Q","1 Drive","2 Cutoff","2 Q","2 Drive","3 Cutoff","3 Q","3 Drive"});
             add(g,t+"Depth",-1,1,0);
+        }
+        // The editor hides the order and extension fields. They use the same
+        // stable, named patch storage as all other unexposed parameters.
+        for(int i=3;i<generators;++i)generator(i);
+        for(int i=0;i<generators;++i){
+            const auto group="Generator "+Str(i+1);
+            rank[i]=add(group,"Position",1,generators,float(i+1),1);
+            if(i<3)extraSource[i]=choice(group,"Extended source",genNames);
+        }
+        juce::StringArray destinations{"None","Pitch","Gain","Pan"};
+        for(int i=0;i<generators;++i)for(auto name:{" Pitch"," Level"," Pan"," Shape"," Xmod"})
+            destinations.add("Gen "+Str(i+1)+name);
+        for(int i=0;i<midiRows;++i){
+            const auto prefix=Str(i+1)+" ";
+            auto k=add("MIDI CC",prefix+"Value",0,1,0,0);
+            if(!i)ccBase=k;
+            choice("MIDI CC",prefix+"Target",destinations);
+            add("MIDI CC",prefix+"Depth",-1,1,0);
         }
         for (int k=hostEnd;k<int(controls.size());++k) hosttext::hidden(*this,k);
         // Values that jump at block boundaries instead of ramping.
@@ -250,9 +295,10 @@ struct Orbit final : Engine
         bool down=false;
         float velocity=0, pitch=0, random=0, phase[2]{}, hold[2]{};
         ADSR amp, mod;
-        Generator gen[3];
+        Generator gen[generators];
         Filter filter[3][2][2];
-    } voices[poly];
+    };
+    std::vector<Voice> voices=std::vector<Voice>(poly);
     struct Channel {
         float bend=0,wheel=0,pressure=0;
         bool sustain=false;
@@ -260,7 +306,7 @@ struct Orbit final : Engine
         float vel[128]{};
     } channels[16];
     uint64_t counter=0;
-    float lastNote=-1, increment[2]{}, spread[3][stacks]{}, detune[3][stacks]{};
+    float lastNote=-1, increment[2]{}, spread[generators][stacks]{}, detune[generators][stacks]{};
     uint32_t seed=27;
     float rnd() {
         seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
@@ -270,7 +316,7 @@ struct Orbit final : Engine
     bool glideAlways() const { return hosttext::index(val[glideMode],2)==0; }
     void trigger(int chan,int note,float vel) {
         int limit=int(val[polyphony]);
-        auto pick=voices;
+        auto pick=voices.data();
         bool overlapping=false;
         for (int i=0;i<limit;++i) {
             auto& v=voices[i];
@@ -283,7 +329,8 @@ struct Orbit final : Engine
             pick->pitch=lastNote>=0 && (overlapping || glideAlways()) ? lastNote : float(note);
             pick->random=rnd();
             pick->hold[0]=rnd(); pick->hold[1]=rnd();
-            for (int i=0;i<3;++i) {
+            for (int i=0;i<generators;++i) {
+                if(i>=3 && val[osc[i]]==0)continue;
                 if (val[osc[i]]==8) {
                     pick->gen[i].noise=rnd();
                     pick->gen[i].oldNoise=rnd();
@@ -437,6 +484,8 @@ struct Orbit final : Engine
         if (!type) return {};
         auto x=val+xmod+4*i;
         int from=int(x[0])-1;
+        if(from<0&&i<3)from=int(val[extraSource[i]])-1;
+        if(from>=generators || (from>=0&&val[osc[from]]==0))from=-1;
         float amount=from<0 ? 0.f : clip(x[2]+mod[4],-1,1);
         float cross=from<0 ? 0.f : clip(v.gen[from].previous,-1,1)*amount;
         int mode=int(x[1]);
@@ -470,6 +519,7 @@ struct Orbit final : Engine
                     value=gen.oldNoise+(gen.noise-gen.oldNoise)*t*t*(3-2*t);
                     if (turned) { gen.oldNoise=gen.noise; gen.noise=rnd(); }
                 } else if(type==6) value=audio->table(phase,shape,256<<int(val[sample+10]));
+                else if(type==2 && std::abs(dt)>1.0e-6f) value=orbitstep::triangle(place+.25,dt,shape==.5f?.5:.05+.9*shape);
                 else if((type==3 || type==4) && dt>1.0e-6f) value=stepWave(type,place,gen.origin[j],dt,shape);
                 else value=shapeWave(type,type==3?frac(phase+.5f):type==2?frac(phase+.25f):phase,std::abs(dt),shape);
                 y={value,value};
@@ -533,28 +583,37 @@ struct Orbit final : Engine
         if (v.amp.stage==0) { v.note=-1; return {}; }
         const float sources[]={0,amp,v.mod.tick(val+env+4,1000/sr,held),lfoTick(v,0),
             lfoTick(v,1),v.velocity,(v.note-60)/60.f,clip(chan.wheel+val[modWheel]),chan.pressure,v.random};
-        float mods[27]{};
+        float mods[3+5*generators+9]{};
         for (int i=0;i<routes;++i) {
             auto route=val+matrix+3*i;
             int src=int(route[0]);
             if (src>0) {
                 float input=src<10?sources[src]:val[src<18?macro+src-10:automation+src-18];
-                mods[int(route[1])]+=route[2]*input;
+                const int to=int(route[1]);
+                mods[to<18?to:3+5*generators+(to-18)]+=route[2]*input;
             }
+        }
+        for(int j=0;j<midiRows;++j){
+            auto a=val+ccBase+3*j;
+            if(a[1]>=1)mods[int(a[1])-1]+=a[0]*a[2];
         }
         v.pitch+=glide*(v.note-v.pitch);
         float bend=clip(chan.bend+2*(val[pitchWheel]-.5f),-1,1);
         float base=hz(v.pitch+120*(val[masterPitch]-.5f)+bend*val[bendRange]+24*clip(mods[0],-2,2));
-        Pair buses[4]{}, gen[3]{};
-        for(int i=0;i<3;++i) {
-            gen[i]=renderGenerator(v,i,base,mods+3+5*i,held);
+        Pair buses[4]{};
+        float previous[generators];
+        for(int j=0;j<playingCount;++j){
+            const int i=playing[j];
+            const auto y=renderGenerator(v,i,base,mods+3+5*i,held);
+            previous[j]=.5f*(y.l+y.r);
             int send=int(val[osc[i]+3]);
-            if (send!=4 && (!soloActive || (send<3 && val[solo[send]]>.5f))) buses[send].add(gen[i]);
+            if (send!=4 && (!soloActive || (send<3 && val[solo[send]]>.5f))) buses[send].add(y);
         }
+        // Publish only after all generators render, keeping feedback one sample late.
+        for(int j=0;j<playingCount;++j)v.gen[playing[j]].previous=previous[j];
         for (int i=0;i<3;++i) {
-            v.gen[i].previous=.5f*(gen[i].l+gen[i].r);
             int send=int(val[lane[i]+8]);
-            if (send+i<3 && val[mute[i]]<.5f) buses[send?send+i:3].add(laneFX(v,i,buses[i],mods+18+3*i));
+            if (send+i<3 && val[mute[i]]<.5f) buses[send?send+i:3].add(laneFX(v,i,buses[i],mods+3+5*generators+3*i));
         }
         buses[3].pan(amp*(1-val[velocitySens]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2]);
         return buses[3];
@@ -568,7 +627,7 @@ struct Orbit final : Engine
         stereo.clear();
         // Ramp continuous performance controls for 5 ms, carrying ramps across
         // small host buffers. Choices and stepped values always jump together.
-        int active[256], count=0;
+        int active[controlsMax], count=0;
         for(int i=0;i<int(controls.size());++i) {
             const auto& c=controls[size_t(i)];
             const float input=p(i);
@@ -597,7 +656,16 @@ struct Orbit final : Engine
             auto a=val+lfo+4*i;
             increment[i]=(a[2]>0 ? float(bpm/60.)*std::exp2(a[2]-4) : a[1])/sr;
         }
-        for(int i=0;i<3;++i) {
+        auto orderedSlots=ordered([this](int k){return val[k];});
+        playingCount=orderedSlots.count;
+        for(int i=0;i<generators;++i){
+            if(int(val[osc[i]])!=lastType[i]){
+                lastType[i]=int(val[osc[i]]);
+                for(auto& v:voices)if(v.note>=0)v.gen[i]=Generator{};
+            }
+        }
+        for(int slot=0;slot<playingCount;++slot){
+            const int i=playing[slot]=orderedSlots.ids[slot];
             auto a=val+osc[i];
             for(int j=0;j<stacks;++j) {
                 float x=a[8]<=1?0:2*j/(a[8]-1)-1;

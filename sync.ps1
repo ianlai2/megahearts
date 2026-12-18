@@ -29,7 +29,7 @@ $tools = @(
 function Copy-Mirror([string]$from, [string]$to, [string[]]$files) {
     if (-not (Test-Path $from)) { Write-Host "skip (missing): $from"; return }
     $rc = @($from, $to) + $files + @('/MIR', '/NFL', '/NDL', '/NJH', '/NJS', '/NP',
-        '/XF', '*.npy', '*.bin', '*.wav', '*.log', '*.exe', '*.obj', '*.lib', '*.pdb', '*.vst3', 'Ableton-QA.md',
+        '/XF', '*.npy', '*.bin', '*.wav', '*.log', '*.exe', '*.obj', '*.lib', '*.pdb', '*.vst3',
         '/XD', '__pycache__', 'b', 'build')
     & robocopy @rc | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE): $from" }
