@@ -72,7 +72,7 @@ foreach ($f in $files) {
     $rel = $f.FullName.Substring($repo.Length + 1)
     if ($rel -eq 'sync.ps1') { continue }   # this file holds the patterns themselves
     if ($f.Name -match $blockedExt) { $problems.Add("blocked file type: $rel"); continue }
-    if ($rel -match '^tools[\\/].*\.txt$') { $problems.Add("parameter dump: $rel"); continue }
+    if ($f.Extension -eq '.txt' -and $f.Name -ne 'CMakeLists.txt') { $problems.Add("text dump: $rel"); continue }
     if ($f.Length -gt 5MB) { $problems.Add("large file ($([math]::Round($f.Length/1MB,1)) MB): $rel"); continue }
     if ($f.Extension -match '^\.(png|jpg|jpeg|gif|webp)$') { continue }
     $text = [IO.File]::ReadAllText($f.FullName)
