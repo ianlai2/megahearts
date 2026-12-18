@@ -135,6 +135,13 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     float yAt(float db)const{return plot.getCentreY()-db*(dev.id==0?4.65f:2.8f);}
     float fracAt(int x)const{return jlimit(0.f,1.f,(x-plot.getX()-14)/float(plot.getWidth()-28));}
     float dbAt(int y)const{return (plot.getCentreY()-y)/(dev.id==0?4.65f:2.8f);}
+    // Analyzer level at frequency f, linearly interpolated between FFT bins so the
+    // low end (few bins per pixel column) draws as a curve, not a staircase.
+    float spectrumAt(const std::array<float,N/2>& a,float f)const{
+        float x=jlimit(1.f,float(N/2-2),f*N/float(dev.rate.load()));
+        int i=int(x);float t=x-float(i);
+        return a[size_t(i)]+(a[size_t(i+1)]-a[size_t(i)])*t;
+    }
     int bin(float f)const{return jlimit(1,N/2-1,int(.5+f*N/dev.rate.load()));}
     void match(){
         if(!refOn||*std::max_element(levels.begin(),levels.end())<-80){hint="Capture a reference, then play the target audio";return;}
@@ -168,8 +175,8 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
             if(fill){p.lineTo(xAt(20000),float(bottom-19));p.lineTo(xAt(20),float(bottom-19));p.closeSubPath();
                 g.setGradientFill(ColourGradient(col.withAlpha(.24f),0,float(plot.getY()),col.withAlpha(.02f),0,float(bottom),false));g.fillPath(p);}
         };
-        line([&](float f){return plot.getY()+12-levels[bin(f)]*1.9f;},spectrum?accent:muted.withAlpha(.55f),1.3f,true);
-        if(refOn)line([&](float f){return plot.getY()+12-reference[bin(f)]*1.9f;},Colour(0xffe09b73),1,false);
+        line([&](float f){return plot.getY()+12-spectrumAt(levels,f)*1.9f;},spectrum?accent:muted.withAlpha(.55f),1.3f,true);
+        if(refOn)line([&](float f){return plot.getY()+12-spectrumAt(reference,f)*1.9f;},Colour(0xffe09b73),1,false);
         if(isEQ()){
             auto& eq=static_cast<Equalizer&>(e);double rate=dev.rate.load();if(eq.use2x(rate))rate*=2;
             g.setColour(muted.withAlpha(.45f));g.drawHorizontalLine(plot.getCentreY(),float(plot.getX()),float(plot.getRight()));
@@ -206,12 +213,7 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         int w=740/cols,h=n<=6?265:132;
         return Rectangle<int>(194+(slot%cols)*w,363+(slot/cols)*h,w-4,h-4);
     }
-    S display(int k){
-        auto& c=e.controls[k];float v=e.p(k);
-        if(!c.options.isEmpty())return c.options[int(v)];
-        S val(v,c.step>=1?0:c.step>=.1f||abs(v)>=100?1:abs(v)<1?3:2);
-        return val+(c.unit.isEmpty()?S():" "+c.unit);
-    }
+    S display(int k){return controlText(e,k);}
     void paint(Graphics& g)override{
         g.fillAll(Colour(0xff161b21));g.setColour(Colour(0xff11151a));g.fillRect(0,0,getWidth(),67);
         g.setColour(accent);

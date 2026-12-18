@@ -38,7 +38,7 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     // frame, before interpolation, DC removal and stereo delay.
     auto transfer=[=](double u) {
         return (1.-.18*drive)*((1.-fuzz)*((1.-amount)*u+amount*std::tanh(gain*u))
-               +fuzz*(std::tanh(6.*u+.7*fuzz)-std::tanh(.7*fuzz)));
+               +fuzz*(std::tanh(6.*u+.15*fuzz)-std::tanh(.15*fuzz)));  // mirrors Ember.h process()
     };
     label(g,"SHAPER TRANSFER",18,9,150,18,white,13,J::centredLeft,true);
     line(g,192,18,211,18,muted);
@@ -86,37 +86,43 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     dot(g,235.5f,midY-scaleY*float(mix*transfer(0.)),3.f,accent);
 
     line(g,449.5f,14,449.5f,188,grid);
-    label(g,"COLOR BOOST",470,9,110,18,white,13,J::centredLeft,true);
-    label(g,Str(hz,0)+" Hz    +"+Str(12.*drive,1)+" dB",582,9,140,18,accent,13,J::centredRight,true);
-    // Use the processor's biquad at a fixed reference rate.
+    // Color pre-emphasis: the processor's own fit (pw::Ember::color), net gain
+    // trim*|H| in dB, 0 dB at the middle grid line, +-12 dB full scale.
+    label(g,"COLOR EMPHASIS",470,9,120,18,white,13,J::centredLeft,true);
     constexpr double rate=48000.;
-    const auto eq=pw::Coeff::make(1,hz,.8,12.*drive,rate);
-    constexpr float left=481.5f, right=709.5f, floorY=88.5f;
+    const auto fit=pw::Ember::color(hz);
+    const bool coloured=fit.db>0;
+    const auto eq=pw::Coeff::make(1,fit.hz*fit.ratio,fit.q,fit.db,rate);
+    auto net=[&](double f){
+        return coloured ? 20.*std::log10(fit.trim*std::abs(eq.eval(std::polar(1.,-pw::tau*f/rate)))) : 0.; };
+    constexpr float left=481.5f, right=709.5f, zeroY=62.5f, pxPerDb=26.f/12.f;
+    double peakDb=-100.;
+    for(int i=0;i<=228;++i) peakDb=std::max(peakDb,net(20.*std::pow(10.,i/76.)));
+    label(g,Str(hz,1)+" Hz   "+(coloured ? (peakDb>=0?"+":"")+Str(peakDb,1)+" dB peak" : Str("bypass")),
+          582,9,140,18,accent,13,J::centredRight,true);
     for(int i=0;i<4;++i) {
         const auto x=left+76*i;
-        line(g,x,34,x,floorY,grid);
+        line(g,x,34,x,90,grid);
         const char* ticks[]={"20","200","2k","20k"};
         label(g,ticks[i],int(x)-16,92,33,16,muted,12,J::centred);
     }
-    for(int i=0;i<3;++i) line(g,left,floorY-i*26,right,floorY-i*26,grid);
+    for(int i=-1;i<=1;++i) line(g,left,zeroY-i*26,right,zeroY-i*26,i? grid : muted.withAlpha(.4f));
     juce::Path response;
     for(int i=0;i<=228;++i) {
-        const double f=20.*std::pow(10.,i/76.);
-        const double db=20.*std::log10(std::abs(eq.eval(std::polar(1.,-pw::tau*f/rate))));
-        const float y=floorY-float(db*52./12.);
+        const float y=zeroY-float(juce::jlimit(-13.,13.,net(20.*std::pow(10.,i/76.)))*pxPerDb);
         if(i==0) response.startNewSubPath(left,y);
         else response.lineTo(left+i,y);
     }
     auto area=response;
-    area.lineTo(right,floorY);
-    area.lineTo(left,floorY);
+    area.lineTo(right,zeroY);
+    area.lineTo(left,zeroY);
     area.closeSubPath();
-    g.setGradientFill(juce::ColourGradient(accent.withAlpha(.42f),left,36,accent.withAlpha(.04f),left,floorY,false));
+    g.setColour(accent.withAlpha(.18f));
     g.fillPath(area);
     g.setColour(accent);
     g.strokePath(response,juce::PathStrokeType(1.8f));
-    const auto cx=left+float(76.*std::log10(hz/20.)), cy=floorY-float(drive*52.);
-    line(g,cx,cy,cx,floorY,accent.withAlpha(.6f));
+    const auto cx=left+float(76.*std::log10(hz/20.)), cy=zeroY-float(juce::jlimit(-13.,13.,net(hz))*pxPerDb);
+    line(g,cx,cy,cx,zeroY,accent.withAlpha(.6f));
     dot(g,cx,cy,4.f,bg);
     dot(g,cx,cy,2.8f,white);
 

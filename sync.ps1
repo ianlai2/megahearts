@@ -38,7 +38,17 @@ function Copy-Mirror([string]$from, [string]$to, [string[]]$files) {
 if (-not $CheckOnly) {
     $Project = (Resolve-Path $Project).Path
     Copy-Mirror (Join-Path $Project 'outputs\Source') (Join-Path $repo 'source') @('*.*')
-    Copy-Mirror (Join-Path $Project 'outputs\screenshots') (Join-Path $repo 'screenshots') @('*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.md')
+    # Only each plugin's default editor screenshot, as screenshots\<Plugin>.png. QA renders stay local.
+    $shotSrc = Join-Path $Project 'outputs\screenshots'
+    $shotDst = Join-Path $repo 'screenshots'
+    if (Test-Path $shotSrc) {
+        New-Item -ItemType Directory -Force $shotDst | Out-Null
+        Get-ChildItem $shotDst -File | Remove-Item -Force
+        foreach ($d in Get-ChildItem $shotSrc -Directory) {
+            $png = Join-Path $d.FullName 'default.png'
+            if (Test-Path $png) { Copy-Item $png (Join-Path $shotDst "$($d.Name).png") -Force }
+        }
+    } else { Write-Host "skip (missing): $shotSrc" }
 
     $toolDir = Join-Path $repo 'tools'
     New-Item -ItemType Directory -Force $toolDir | Out-Null

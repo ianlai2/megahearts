@@ -2,6 +2,7 @@
 #include "Engine.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -335,6 +336,8 @@ struct Rack final : Engine
     int master, trim, blendId, reduce, crossover[4]{}, macro[8], sumMode=-1;
     int active[5]{}, count=0;
     float sr=48000.f, inputLevel=1.f, outputLevel=1.f, masterMix=1.f;
+    // Sample rate for the editor visual; written in prepare(), read relaxed from paint().
+    std::atomic<float> viewRate{48000.f};
     bool solo=false, firstUpdate=true, average=true, protection=false;
 
     explicit Rack(bool multiband):bands(multiband)
@@ -425,6 +428,7 @@ struct Rack final : Engine
     void prepare(double rate,int) override
     {
         sr=float(rate);
+        viewRate.store(sr,std::memory_order_relaxed);
         firstUpdate=true;
         count=0;
         for(auto& s:split) s={};

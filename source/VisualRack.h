@@ -29,12 +29,14 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
     };
     auto state = [&](int n) -> Str {
         if (mode[n] == 0) return "OFF";
-        if (!enabled(n)) return mode[n] == 2 ? "MUTE" : "EXCL";
+        // Relay solo excludes a muted lane too; only Divide keeps MUTE.
+        if (!enabled(n)) return mode[n] == 2 && (bands || !solo) ? "MUTE" : "EXCL";
         if (mode[n] == 2) return "DRY";
         if (mode[n] == 3) return "SOLO";
         return "ON";
     };
-    auto db = [](float v) { return (v > 0 ? Str("+") : Str()) + Str(v,1) + " dB"; };
+    // Rack treats gain at or below -89.99 dB as silence.
+    auto db = [](float v) { return v <= -89.99f ? Str("-inf dB") : (v > 0 ? Str("+") : Str()) + Str(v,1) + " dB"; };
     if (bands) {
         // Each leaf is its LR4 low-pass multiplied by every preceding
         // high-pass. Matched all-pass sections have unity magnitude.
@@ -50,7 +52,7 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
         for (int i = 0; i+1 < count; ++i) {
             int x = 184+i*137;
             label(g,"S"+Str(active[i]),x,9,26,18,muted,12.f);
-            label(g,Str(int(cuts[i]))+" Hz",x+27,9,96,18,accent,14.f,juce::Justification::centredLeft,true);
+            label(g,Str(juce::roundToInt(cuts[i]))+" Hz",x+27,9,96,18,accent,14.f,juce::Justification::centredLeft,true);
         }
         if (count < 2)
             label(g, count ? "FULL RANGE" : "ALL BANDS OFF",185,9,170,18,accent,13.f);

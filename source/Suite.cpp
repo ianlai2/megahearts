@@ -1,4 +1,5 @@
 #include "Filters.h"
+#include "Ember.h"
 #include "Orbit.h"
 #include "Tables.h"
 #include "Rack.h"
@@ -25,29 +26,64 @@ std::unique_ptr<Engine> makeDevice(int i){
     default:return std::make_unique<Rack>(false);
     }
 }
-S paramID(int i){return "p"+S(i);}
+S paramID(const Engine::Control& c,int i){return c.id.isNotEmpty()?c.id:"p"+S(i);}
+std::unique_ptr<RangedAudioParameter> makeParameter(const Engine::Control& c,int i){
+    ParameterID id{paramID(c,i),1};
+    auto name=c.hostName.isNotEmpty()?c.hostName:c.group+" / "+c.label;
+    auto toText=c.toText;auto fromText=c.fromText;
+    if(c.boolean){
+        auto labels=c.options.size()==2?c.options:StringArray{"Off","On"};
+        auto attrs=AudioParameterBoolAttributes().withLabel(c.unit)
+            .withStringFromValueFunction([toText,labels](bool b,int n){return toText?toText(b?1.f:0.f,n):labels[b?1:0];})
+            .withValueFromStringFunction([fromText,labels](const S& t){return fromText?fromText(t)>=.5f:t.trim().equalsIgnoreCase(labels[1]);});
+        return std::make_unique<AudioParameterBool>(id,name,c.initial>=.5f,attrs);
+    }
+    if(c.options.size()){
+        auto attrs=AudioParameterChoiceAttributes().withLabel(c.unit);
+        if(toText)attrs=attrs.withStringFromValueFunction([toText](int v,int n){return toText(float(v),n);});
+        if(fromText)attrs=attrs.withValueFromStringFunction([fromText](const S& t){return int(std::lround(fromText(t)));});
+        return std::make_unique<AudioParameterChoice>(id,name,c.options,int(c.initial),attrs);
+    }
+    NormalisableRange<float> range(c.lo,c.hi,c.step);
+    if(c.toNorm&&c.fromNorm){
+        auto to=c.toNorm,from=c.fromNorm;
+        range=NormalisableRange<float>(c.lo,c.hi,[from](float,float,float t){return from(t);},[to](float,float,float x){return to(x);});
+        range.interval=c.step;
+    }else{
+        if(c.centre!=0 && c.centre>c.lo && c.centre<c.hi)range.setSkewForCentre(c.centre);
+        if(c.unit=="Hz"&&c.lo>=20&&c.hi>=1000){
+            range=NormalisableRange<float>(c.lo,c.hi,
+                [](float a,float b,float t){return a*std::pow(b/a,t);},
+                [](float a,float b,float x){return std::log(x/a)/std::log(b/a);});
+            range.interval=c.step;
+        }
+    }
+    auto attrs=AudioParameterFloatAttributes().withLabel(c.unit);
+    if(toText)attrs=attrs.withStringFromValueFunction([toText](float v,int n){return toText(v,n);});
+    if(fromText)attrs=attrs.withValueFromStringFunction([fromText](const S& t){return fromText(t);});
+    return std::make_unique<AudioParameterFloat>(id,name,range,c.initial,attrs);
+}
 State::ParameterLayout layout(Engine& e){
     State::ParameterLayout l;
     int i=0;
     for(auto& c:e.controls){
-        ParameterID id{paramID(i++),1};
-        auto name=c.group+" / "+c.label;
-        if(c.options.size())l.add(std::make_unique<AudioParameterChoice>(id,name,c.options,int(c.initial)));
-        else{
-            NormalisableRange<float> range(c.lo,c.hi,c.step);
-            if(c.centre!=0 && c.centre>c.lo && c.centre<c.hi)range.setSkewForCentre(c.centre);
-            if(c.unit=="Hz"&&c.lo>=20&&c.hi>=1000){
-                range=NormalisableRange<float>(c.lo,c.hi,
-                    [](float a,float b,float t){return a*std::pow(b/a,t);},
-                    [](float a,float b,float x){return std::log(x/a)/std::log(b/a);});
-                range.interval=c.step;
-            }
-            auto attrs=AudioParameterFloatAttributes().withLabel(c.unit);
-            l.add(std::make_unique<AudioParameterFloat>(id,name,range,c.initial,attrs));
-        }
+        if(!c.hidden)l.add(makeParameter(c,i));
+        ++i;
     }
     return l;
 }
+// A parameter that is not exposed to the host. Keeps p() working through a
+// plain-value atomic that follows every setValueNotifyingHost call.
+struct Hidden final : AudioProcessorParameter::Listener {
+    std::unique_ptr<RangedAudioParameter> param;
+    std::atomic<float> raw{0};
+    explicit Hidden(std::unique_ptr<RangedAudioParameter> p):param(std::move(p)){
+        raw.store(param->convertFrom0to1(param->getValue()));param->addListener(this);
+    }
+    ~Hidden()override{param->removeListener(this);}
+    void parameterValueChanged(int,float v)override{raw.store(param->convertFrom0to1(v));}
+    void parameterGestureChanged(int,bool)override{}
+};
 struct Processor final : AudioProcessor {
     int id;
     std::unique_ptr<Engine> eng;
@@ -60,6 +96,7 @@ struct Processor final : AudioProcessor {
     CriticalSection fileLock;
     S wave;
     int page=0;
+    std::vector<std::unique_ptr<Hidden>> hidden;
     static BusesProperties io(int i){
         BusesProperties b;
         if(i!=6)b.addBus(true,"Input",AudioChannelSet::stereo(),true);
@@ -69,7 +106,11 @@ struct Processor final : AudioProcessor {
     Processor(int i):AudioProcessor(io(i)),id(i),eng(makeDevice(id)),state(*this,nullptr,Identifier(names[id]),layout(*eng)){
         int k=0;
         for(auto& c:eng->controls){
-            c.parameter=state.getParameter(paramID(k));c.raw=state.getRawParameterValue(paramID(k++));
+            if(c.hidden){
+                hidden.push_back(std::make_unique<Hidden>(makeParameter(c,k)));
+                c.parameter=hidden.back()->param.get();c.raw=&hidden.back()->raw;
+            }else{c.parameter=state.getParameter(paramID(c,k));c.raw=state.getRawParameterValue(paramID(c,k));}
+            ++k;
         }
         for(auto& sample:audio)sample.store(0);
         for(auto& m:meter)m.store(0);
@@ -94,7 +135,7 @@ struct Processor final : AudioProcessor {
     const S getProgramName(int)override{return "Current";}
     void changeProgramName(int,const S&)override{}
     void prepareToPlay(double sr,int n)override{
-        rate=sr;eng->prepare(sr,std::max(n,1));setLatencySamples(eng->latency());
+        rate=sr;eng->viewRate.store(sr);eng->prepare(sr,std::max(n,1));setLatencySamples(eng->latency());
     }
     bool isBusesLayoutSupported(const BusesLayout& b)const override{
         return b.getMainOutputChannelSet()==AudioChannelSet::stereo() && (id==6||b.getMainInputChannelSet()==AudioChannelSet::stereo());
@@ -130,15 +171,38 @@ struct Processor final : AudioProcessor {
     ValueTree snapshot(){
         auto v=state.copyState();
         v.setProperty("sourceWav",fileName(),nullptr);
+        if(!hidden.empty()){
+            ValueTree h("HIDDEN");int k=0;
+            for(auto& c:eng->controls){
+                if(c.hidden)h.appendChild(ValueTree("PARAM",{{"id",paramID(c,k)},{"value",c.parameter->getValue()}}),nullptr);
+                ++k;
+            }
+            v.appendChild(h,nullptr);
+        }
         return v;
     }
     bool apply(ValueTree v){
-        if(!v.isValid()||!v.hasType(state.state.getType())||v.getNumChildren()!=int(eng->controls.size()))return false;
-        for(int i=0;i<v.getNumChildren();i++){
-            auto a=v.getChild(i);
-            if(!a.hasProperty("value")||!std::isfinite(float(a["value"]))||a["id"].toString()!=paramID(i))return false;
+        if(!v.isValid()||!v.hasType(state.state.getType()))return false;
+        auto copy=v.createCopy();
+        auto h=copy.getChildWithName("HIDDEN");
+        if(h.isValid())copy.removeChild(h,nullptr);
+        StringArray hostIDs;int k=0;
+        for(auto& c:eng->controls){if(!c.hidden)hostIDs.add(paramID(c,k));++k;}
+        if(copy.getNumChildren()!=hostIDs.size())return false;
+        for(int i=0;i<copy.getNumChildren();i++){
+            auto a=copy.getChild(i);
+            if(!a.hasProperty("value")||!std::isfinite(float(a["value"]))||a["id"].toString()!=hostIDs[i])return false;
         }
-        state.replaceState(v.createCopy());
+        state.replaceState(copy);
+        k=0;
+        for(auto& c:eng->controls){
+            if(c.hidden){
+                auto saved=h.getChildWithProperty("id",paramID(c,k));
+                float norm=saved.isValid()?float(saved["value"]):c.parameter->getDefaultValue();
+                c.parameter->setValueNotifyingHost(std::isfinite(norm)?jlimit(0.f,1.f,norm):c.parameter->getDefaultValue());
+            }
+            ++k;
+        }
         setFile(v["sourceWav"].toString());
         return true;
     }
