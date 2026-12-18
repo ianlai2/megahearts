@@ -33,22 +33,21 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     using Str=juce::String;
     const double drive=e.p(0)*.01, fuzz=e.p(1)*.01, width=e.p(2),
                  hz=e.p(3), mix=e.p(4)*.01;
-    const double gain=1.+10.*drive*drive, amount=std::min(1.,3.*drive);
-    // Static shaper at a unit peak. Display the mix law in the same reference
-    // frame, before interpolation, DC removal and stereo delay.
-    auto transfer=[=](double u) {
-        return (1.-.18*drive)*((1.-fuzz)*((1.-amount)*u+amount*std::tanh(gain*u))
-               +fuzz*(std::tanh(6.*u+.15*fuzz)-std::tanh(.15*fuzz)));  // mirrors Ember.h process()
-    };
+    // The processor's own static shaper (output / envelope for input / envelope),
+    // so the curve is exactly what process() applies at unit Color gain. The mix
+    // law is drawn in the same frame; the .12/.88 half-sample interpolation and
+    // the stereo delay are not part of the static curve.
+    auto transfer=[=](double u) { return pw::Ember::shape(u,drive,fuzz); };
     label(g,"SHAPER TRANSFER",18,9,150,18,white,13,J::centredLeft,true);
     line(g,192,18,211,18,muted);
     label(g,"Dry",217,9,34,18,muted);
     line(g,256,18,275,18,white);
     label(g,"Wet",281,9,36,18,white);
     line(g,322,18,341,18,accent,2.5f);
-    label(g,"Mix  "+Str(100.*mix,1)+"%",347,9,90,18,accent,13,J::centredLeft,true);
+    label(g,"Mix  "+controlText(e,4),347,9,90,18,accent,13,J::centredLeft,true);
     constexpr float x0=46.5f, x1=424.5f, midY=104.5f, plotH=64.f;
-    const float limit=std::max(1.f,float(std::ceil(-10.*transfer(-1.))*.1));
+    // Shaper and mix law are monotonic, so the ends bound the curve.
+    const float limit=std::max(1.f,float(std::ceil(10.*std::max(std::abs(transfer(-1.)),std::abs(transfer(1.)))-1e-6)*.1));
     const float scaleY=plotH/limit;
     for(int i=0;i<=8;++i) {
         const float x=x0+(x1-x0)*i/8.f, y=midY+(i-4)*plotH/4.f;
@@ -58,10 +57,16 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     }
     for (int k=-1;k<=1;++k) {
         const Str value=k>0 ? Str("+1") : Str(k);
-        label(g,k && limit>1.f ? Str(limit*k,1) : value,4,96-64*k,34,17,muted,12,J::centredRight);
+        label(g,k && limit>1.f ? (k>0?"+":"")+Str(limit*k,1) : value,16,96-64*k,24,17,muted,12,J::centredRight);
         label(g,value,220+189*k,175,31,17,muted,12,J::centred);
     }
-    label(g,"Input",270,175,96,17,muted,12);
+    label(g,"Input / peak",262,175,110,17,muted,12);
+    {
+        // Vertical axis title, rotated, left of the value labels.
+        const juce::Graphics::ScopedSaveState s(g);
+        g.addTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi,10.f,104.5f));
+        label(g,"Output / peak",-40,97,100,15,muted,11,J::centred);
+    }
     juce::Path wet,blend;
     for(int i=0;i<=504;++i) {
         const double u=i/252.-1., v=transfer(u);
@@ -88,8 +93,9 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     line(g,449.5f,14,449.5f,188,grid);
     // Color pre-emphasis: the processor's own fit (pw::Ember::color), net gain
     // trim*|H| in dB, 0 dB at the middle grid line, +-12 dB full scale.
-    label(g,"COLOR EMPHASIS",470,9,120,18,white,13,J::centredLeft,true);
-    constexpr double rate=48000.;
+    label(g,"COLOR",470,9,60,18,white,13,J::centredLeft,true);
+    // Same filter design and sample rate as the processor (viewRate is stored in prepare()).
+    const double rate=juce::jlimit(8000.,768000.,e.viewRate.load(std::memory_order_relaxed));
     const auto fit=pw::Ember::color(hz);
     const bool coloured=fit.db>0;
     const auto eq=pw::Coeff::make(1,fit.hz*fit.ratio,fit.q,fit.db,rate);
@@ -98,8 +104,8 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     constexpr float left=481.5f, right=709.5f, zeroY=62.5f, pxPerDb=26.f/12.f;
     double peakDb=-100.;
     for(int i=0;i<=228;++i) peakDb=std::max(peakDb,net(20.*std::pow(10.,i/76.)));
-    label(g,Str(hz,1)+" Hz   "+(coloured ? (peakDb>=0?"+":"")+Str(peakDb,1)+" dB peak" : Str("bypass")),
-          582,9,140,18,accent,13,J::centredRight,true);
+    label(g,controlText(e,3)+"   "+(coloured ? (peakDb>=0?"+":"")+Str(peakDb,1)+" dB peak" : Str("bypass")),
+          532,9,190,18,accent,13,J::centredRight,true);
     for(int i=0;i<4;++i) {
         const auto x=left+76*i;
         line(g,x,34,x,90,grid);
@@ -107,6 +113,8 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
         label(g,ticks[i],int(x)-16,92,33,16,muted,12,J::centred);
     }
     for(int i=-1;i<=1;++i) line(g,left,zeroY-i*26,right,zeroY-i*26,i? grid : muted.withAlpha(.4f));
+    for(int i=-1;i<=1;++i)
+        label(g,i>0?"+12":i<0?"-12":"0 dB",449,int(zeroY)-26*i-8,30,16,muted,11,J::centredRight);
     juce::Path response;
     for(int i=0;i<=228;++i) {
         const float y=zeroY-float(juce::jlimit(-13.,13.,net(20.*std::pow(10.,i/76.)))*pxPerDb);
@@ -128,8 +136,9 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
 
     line(g,470,116.5f,722,116.5f,grid);
     label(g,"WET DELAY",470,124,110,18,white,13,J::centredLeft,true);
-    label(g,width==0. ? Str("Aligned") : Str(width>0 ? "L +":"R +")+Str(std::abs(width)*.1,2)+" ms",
-          590,124,132,18,accent,13,J::centredRight,true);
+    // Width % maps to 0.1 ms per % on the delayed side (Ember.h: lag = width*1e-4*sr).
+    label(g,width==0. ? Str("Aligned") : controlText(e,2)+"   ("+Str(width>0 ? "L":"R")+" +"+Str(std::abs(width)*.1,2)+" ms)",
+          560,124,162,18,accent,13,J::centredRight,true);
     for(int ch=0;ch<2;++ch) {
         const float y=156.5f+23*ch, start=495.5f;
         const float x=start+float(2.2*std::max(0.,ch ? -width:width));
@@ -142,6 +151,52 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
         if(x>start) line(g,start,y,x,y,accent,2);
         dot(g,x,y,4.f,accent);
     }
+    label(g,"0",487,186,18,14,muted,11,J::centred);
+    label(g,"10 ms",690,186,40,14,muted,11,J::centredRight);
+}
+}
+
+namespace pwvis {
+// Ember's plot depends only on its five controls, the sample rate, the accent,
+// the bounds and the physical pixel scale. The editor repaints at 25 Hz, so keep
+// the finished plot in an image per editor and blit it while nothing changed:
+// no Paths, Strings or glyph layout are built on an unchanged frame. Message
+// thread only (paint). At fractional display scales the image could not land on
+// whole physical pixels, so those paint directly every frame.
+struct EmberCache {
+    const Engine* owner=nullptr;
+    float key[7]{};
+    juce::uint32 ink=0;
+    bool software=false;
+    juce::Image image;
+};
+inline void emberCached(juce::Graphics& g, int w, int h, const Engine& e, juce::Colour accent)
+{
+    const float scale=g.getInternalContext().getPhysicalPixelScaleFactor();
+    if(scale<1.f || scale>4.f || scale!=std::round(scale)) { ember(g,e,accent); return; }
+    static EmberCache slots[4];
+    static int next=0;
+    const float key[7]={e.p(0),e.p(1),e.p(2),e.p(3),e.p(4),
+                        float(e.viewRate.load(std::memory_order_relaxed)),scale};
+    // Render the cache with the same renderer as the target so text and edges match.
+    const bool software=dynamic_cast<juce::LowLevelGraphicsSoftwareRenderer*>(&g.getInternalContext())!=nullptr;
+    const int pw=juce::roundToInt(float(w)*scale), ph=juce::roundToInt(float(h)*scale);
+    EmberCache* slot=nullptr;
+    for(auto& c:slots) if(c.owner==&e) slot=&c;
+    const bool hit=slot && slot->ink==accent.getARGB() && slot->software==software && std::equal(key,key+7,slot->key)
+                   && slot->image.getWidth()==pw && slot->image.getHeight()==ph;
+    if(!hit) {
+        if(!slot) { slot=&slots[next]; next=(next+1)%4; }
+        if(slot->image.getWidth()!=pw || slot->image.getHeight()!=ph || slot->software!=software)
+            slot->image=software ? juce::Image(juce::Image::RGB,pw,ph,false,juce::SoftwareImageType())
+                                 : juce::Image(juce::Image::RGB,pw,ph,false);
+        slot->owner=&e; slot->ink=accent.getARGB(); slot->software=software; std::copy(key,key+7,slot->key);
+        juce::Graphics ig(slot->image);
+        ig.addTransform(juce::AffineTransform::scale(scale));
+        ig.fillAll(bg);
+        ember(ig,e,accent);
+    }
+    g.drawImageTransformed(slot->image,juce::AffineTransform::scale(1.f/scale));
 }
 }
 
@@ -158,7 +213,7 @@ inline void drawVisual(juce::Graphics& g, juce::Rectangle<int> bounds, int id,
     g.fillAll(pwvis::bg);
     switch(id) {
         case 1: case 4: case 7: pwvis::tables(g,id,e,accent,page); break;
-        case 3: pwvis::ember(g,e,accent); break;
+        case 3: pwvis::emberCached(g,bounds.getWidth(),bounds.getHeight(),e,accent); break;
         case 5: case 9: pwvis::rack(g,id,e,accent,page); break;
         case 6: pwvis::orbit(g,id,e,accent,page); break;
         default: break;

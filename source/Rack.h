@@ -1,5 +1,7 @@
 #pragma once
 #include "Engine.h"
+#include "HostText.h"
+#include "Filters.h" // pw::TailSleep
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -46,11 +48,41 @@ struct Rack final : Engine
             return x - bp*2.828427124f;
         }
     };
+    // Crossover path in double precision (float left -110 dBFS residuals on
+    // low-frequency material; double reaches the reference's noise floor).
+    struct PairD
+    {
+        double l=0, r=0;
+        PairD() = default;
+        PairD(double a,double b):l(a),r(b) {}
+        explicit PairD(Pair p):l(p.l),r(p.r) {}
+        Pair f() const { return {float(l),float(r)}; }
+        PairD operator+(PairD o) const { return {l+o.l,r+o.r}; }
+        PairD operator-(PairD o) const { return {l-o.l,r-o.r}; }
+        PairD operator*(double k) const { return {l*k,r*k}; }
+    };
+    struct FilterD
+    {
+        PairD ic1, ic2, lp, bp, hp;
+        void tick(PairD x, double g, double k=1.4142135623730951)
+        {
+            hp = (x - ic1*(g+k) - ic2)*(1./(1.+g*(g+k)));
+            bp = ic1 + hp*g;
+            lp = ic2 + bp*g;
+            ic1 = bp*2. - ic1;
+            ic2 = lp*2. - ic2;
+        }
+        PairD allpass(PairD x, double g)
+        {
+            tick(x,g);
+            return x - bp*2.8284271247461903;
+        }
+    };
     struct Split
     {
-        Filter first, second, align[5], reference;
-        float g=0;
-        Pair cut(Pair& residual)
+        FilterD first, second, align[5], reference;
+        double g=0;
+        PairD cut(PairD& residual)
         {
             auto all = first.allpass(residual, g);
             second.tick(first.lp,g);
@@ -253,75 +285,94 @@ struct Rack final : Engine
         }
     };
 
+    // One lane: three effect slots, then gain and pan. Host controls mirror the
+    // reference lane parameters; the rest is hidden internal state.
     struct Lane
     {
-        int status, link=-1, order, type[3], param[12];
-        int mode=0;
-        bool parallel=false, reverse=false;
+        // Host controls (normalised values, see HostText.h).
+        int gainId=-1, panId=-1, mixId=-1, postId=-1, muteId=-1, soloId=-1;
+        // Hidden: status = lane enabled (Off/On). link = Divide band Post (same as
+        // postId) or Relay "parallel with next lane". order = slot order.
+        // param[0..8] = slot Amount/Color/Mix, param[9..11] = gain/pan/mix ids.
+        int status=-1, link=-1, order=-1, type[3]{}, param[12]{};
+        bool on=true, muted=false, soloed=false, parallel=false, reverse=false;
         Unit unit[3];
         float mod[12]{}, value[12]{}, left=1,right=1,wet=1,send=1;
-        Pair tick(Pair x)
+        Pair effects(Pair x)
         {
-            if(mode==0 || mode==2) return x;
             Pair y=x;
             if (reverse) for (int j=2;j>=0;--j) y=unit[j].tick(y);
             else for (auto& u:unit) y=u.tick(y);
-            y=blend(x,y,wet);
+            return wet>=1.f ? y : blend(x,y,wet);
+        }
+        Pair tick(Pair x)
+        {
+            const Pair y=effects(x);
             return {y.l*left,y.r*right};
         }
     } lanes[7];
+
     struct Lfo
     {
-        int shape, rate, clock, phase, depth, trigger;
-        float cursor=0,random=0;
+        hosttext::Lfo id{};
+        float cursor=0,random=0,previous=0,next=0;
+        bool high=false;
         unsigned seed=3977;
-        void stepRandom()
+        float stepRandom()
         {
             seed=1664525u*seed+1013904223u;
-            random=float(seed>>8)*(1.f/8388608.f)-1.f;
+            return float(seed>>8)*(1.f/8388608.f)-1.f;
         }
-        float next(const Rack& rack,float beats,float dt,bool attack)
+        void restart() { cursor=0; previous=next; next=stepRandom(); }
+        float tick(const Rack& rack,float beats,float dt,float level)
         {
-            static constexpr float speeds[]={0.f,8.f,6.f,4.f,3.f,2.f,4.f/3.f,1.f,.5f,.25f,.125f};
-            int sync=int(rack.p(clock));
-            float speed=sync ? beats*speeds[sync] : rack.p(rate);
-            if (attack && rack.p(trigger)>.5f) {cursor=0;stepRandom();}
-            float pos=cursor+rack.p(phase)/360.f;
+            static constexpr float noteBeats[]={1.f,2.f/3.f,.5f,1.f/3.f,.25f,1.f/6.f,.125f};
+            const bool sync=hosttext::index(rack.p(id.sync),2)==1;
+            const float speed=sync ? beats/(std::max(1.f,rack.p(id.numerator))*noteBeats[hosttext::index(rack.p(id.denominator),7)])
+                                   : float(hosttext::lfoHz(rack.p(id.rate)));
+            const bool over=level>=rack.p(id.threshold);
+            if (over && !high && hosttext::index(rack.p(id.retrigger),3)>0) restart();
+            high=over;
+            float pos=cursor+(rack.p(id.phase)-.5f);
             pos-=std::floor(pos);
-            cursor+=dt*speed;
             float v=0;
-            switch (int(rack.p(shape))) {
+            switch (hosttext::index(rack.p(id.shape),6)) {
                 case 0: v=std::sin(pos*2.f*pi); break;
                 case 1: v=1.f-std::abs(4.f*pos-2.f); break;
                 case 2: v=pos<.5f?1.f:-1.f; break;
                 case 3: v=2.f*pos-1.f; break;
-                case 4: v=1.f-2.f*pos; break;
-                default: v=random; break;
+                case 4: { float t=pos*pos*(3.f-2.f*pos); v=previous+(next-previous)*t; break; }
+                default: v=next; break;
             }
-            if (cursor>=1.f) {cursor-=std::floor(cursor);stepRandom();}
-            return v*rack.p(depth)*.01f;
+            cursor+=dt*speed;
+            if (cursor>=1.f) { cursor-=std::floor(cursor); previous=next; next=stepRandom(); }
+            return v*rack.p(id.depth);
         }
     } lfo[2];
 
     struct Detector
     {
-        int attack, decay, sustain, release, threshold, sensitivity;
-        bool high=false, rising=false, trigger=false;
-        float value=0,followIn=0,peak=0,att=0,dec=0,rel=0,sus=0,thresh=0,scale=0,drop=0;
+        hosttext::Env id{};
+        bool high=false, rising=false;
+        float value=0,follower=0,att=0,dec=0,rel=0,sus=0,thresh=0,depth=1;
+        int mode=0;
         void configure(const Rack& rack)
         {
-            auto coef=[&](int i){return 1.f-std::exp(-1000.f/(rack.sr*rack.p(i)));};
-            att=coef(attack);dec=coef(decay);rel=coef(release);
-            sus=rack.p(sustain)*.01f; thresh=gainDb(rack.p(threshold));
-            scale=gainDb(rack.p(sensitivity));
-            drop=std::exp(-100.f/rack.sr);
+            auto coef=[&](int i){
+                const double ms=hosttext::envMs(rack.p(i));
+                return ms<=0 ? 1.f : float(1.-std::exp(-1000./(double(rack.sr)*ms)));
+            };
+            att=coef(id.attack);dec=coef(id.decay);rel=coef(id.release);
+            sus=rack.p(id.sustain); thresh=rack.p(id.threshold);
+            depth=3.f*rack.p(id.depth);
+            mode=hosttext::index(rack.p(id.mode),3);
         }
-        void tick(float level)
+        void tick(Pair in)
         {
-            peak=std::max(level,peak*drop);
-            followIn=follow(followIn,level,att,rel);
-            if(!high && peak>=thresh) high=rising=trigger=true;
-            if(high && peak<thresh*.8f) high=rising=false;
+            const float level=mode==1 ? std::sqrt(.5f*(in.l*in.l+in.r*in.r)) : in.peak();
+            follower=follow(follower,level,att,rel);
+            if(!high && level>=thresh && thresh>0) high=rising=true;
+            if(high && level<thresh*.8f) high=rising=false;
             if (!high) value-=rel*value;
             else if (rising) {
                 value+=att*(1.5f-value);
@@ -333,168 +384,281 @@ struct Rack final : Engine
     struct Route { int source, target, dest, depth; } routes[12];
     Split split[4];
     bool bands;
-    int master, trim, blendId, reduce, crossover[4]{}, macro[8], sumMode=-1;
+    int master, trim, blendId, reduce, crossover[4]{}, macro[8], sumMode=-1, outputMode=-1, slot0=-1, slot37=-1;
     int active[5]{}, count=0;
     float sr=48000.f, inputLevel=1.f, outputLevel=1.f, masterMix=1.f;
     // Sample rate for the editor visual; written in prepare(), read relaxed from paint().
     std::atomic<float> viewRate{48000.f};
-    bool solo=false, firstUpdate=true, average=true, protection=false;
+    bool solo=false, bandSolo=false, firstUpdate=true, average=false, protection=false, silent=false;
+
+    // Our lane index for reference lane k (1-based). Divide: lanes 1..5 are the
+    // bands, reference lane 6 is Pre FX (our 0) and lane 7 is Post FX (our 6).
+    int laneIndex(int k) const { return bands ? (k<=5 ? k : k==6 ? 0 : 6) : k-1; }
 
     explicit Rack(bool multiband):bands(multiband)
     {
-        const S main=bands?"Crossover":"Routing";
-        auto percent=[&](S group,S label,float init=100.f) {
-            return add(group,label,0,100,init,.1f,"%");
-        };
-        if (bands) {
-            static constexpr float init[4]={169.f,250.f,3000.f,4040.f};
-            for (int i=0;i<4;++i)
-                crossover[i]=add(main,"Split "+S(i+1),60,12000,init[i],1,"Hz",850);
-        } else {
-            for (int n=0;n<6;++n)
-                lanes[n].link=choice(main,S(n+1)+" into "+S(n+2),{"Series","Parallel"});
-            sumMode=choice(main,"Parallel sum",{"Average","Add"});
-        }
-        trim=add(main,"Input",-30,18,0,.1f,"dB");
-        master=add(main,"Output",-60,18,0,.1f,"dB");
-        blendId=percent(main,"Mix");
-        reduce=choice(main,"Ceiling",{"Off","Soft limit"});
+        using namespace hosttext;
         juce::StringArray names;
         if (bands) names={"Pre FX","Band 1","Band 2","Band 3","Band 4","Band 5","Post FX"};
         else for(int n=1;n<=7;++n) names.add("Lane "+S(n));
+        const S main=bands?"Crossover":"Routing";
+        auto addLane=[&](int k){
+            auto& lane=lanes[laneIndex(k)];
+            const S g=names[laneIndex(k)], h="Lane "+S(k)+" > ";
+            lane.gainId=raw(*this,g,"Gain",h+"Gain",gainUnity,gainText,{},parseGain);
+            lane.panId=raw(*this,g,"Pan",h+"Pan",.5f,panText,{},parsePan);
+            lane.mixId=raw(*this,g,"Mix",h+"Mix",1.f,percentText,"%");
+            lane.postId=raw(*this,g,"Post",h+"Post",1.f,percentText,"%");
+            lane.muteId=flag(*this,g,"Mute",h+"Mute","false","true");
+            lane.soloId=flag(*this,g,"Solo",h+"Solo","false","true");
+            lane.param[9]=lane.gainId; lane.param[10]=lane.panId; lane.param[11]=lane.mixId;
+            if (bands) lane.link=lane.postId;
+        };
+        auto addMacros=[&]{ for (int i=0;i<8;++i) macro[i]=raw(*this,"Macros","Macro "+S(i+1),"Macro "+S(i+1),0.f,macroText,"%"); };
+        auto addModulators=[&]{
+            lfo[0].id=addLfo(*this,1); lfo[1].id=addLfo(*this,2);
+            detector[0].id=addEnv(*this,1); detector[1].id=addEnv(*this,2);
+            raw(*this,"MIDI","Mod Wheel","MIDI > Mod Wheel",0.f,percentText,"%");
+            raw(*this,"MIDI","Pitch Wheel","MIDI > Pitch Wheel",.5f,bipolarText,{},parseScaled(200.,.5));
+            addUnused(*this,1,9);
+        };
+        auto addPitch=[&]{
+            pick(*this,"Pitch","Lowest Note","PITCH > Lowest Note",noteNames(false),12);
+            pick(*this,"Pitch","Highest Note","PITCH > Highest Note",noteNames(false),60);
+            raw(*this,"Pitch","Sensitivity","PITCH > Sensitivity",.5f,percentText,"%");
+            pick(*this,"Pitch","Root","PITCH > Root",noteNames(true),45);
+            raw(*this,"Pitch","Threshold","PITCH > Threshold",0.0031622776f,thresholdText,{},parseThreshold);
+            addUnused(*this,10,12);
+        };
+        auto addBypass=[&]{
+            auto& c=at(flag(*this,main,"Bypass","Bypass","Off","On"));
+            c.bypass=true;
+            c.normText=[](double v,int){ return S(v>.5 ? "On" : "Off"); };
+        };
+        auto addWheels=[&]{
+            raw(*this,"MIDI","Pitch wheel","Pitch Wheel",.5f,bipolarText,{},parseScaled(200.,.5));
+            raw(*this,"MIDI","Mod wheel","Mod Wheel",0.f,percentText,"%");
+        };
+        auto addMain=[&]{
+            master=raw(*this,main,"Main Gain","Main Gain",gainUnity,gainText,{},parseGain);
+            blendId=raw(*this,main,"Main Mix","Main Mix",1.f,percentText,"%");
+        };
+        // Host parameter order of the references.
+        if (bands) {
+            static constexpr float init[4]={169.f,250.f,3000.f,4040.f};
+            for (int i=0;i<4;++i) {
+                crossover[i]=add(main,"Split "+S(i+1),60,12000,init[i],0.f);
+                auto& c=at(crossover[i]);
+                c.hostName="Split "+S(i+1)+" Frequency";
+                c.fromText=[](const S& t){ return float(parseHzValue(t)); };
+                c.toNorm=[](float hz){ return float(std::log(double(hz)/60.)/std::log(200.)); };
+                c.fromNorm=[](float t){ return float(splitHz(double(t))); };
+                c.normText=[this,i](double t,int){ return hzText(splitHz(double(effectiveSplit(i,float(t))))); };
+                c.toText=[this,i](float hz,int){ return hzText(splitHz(double(effectiveSplit(i,splitNorm(hz))))); };
+            }
+            for (int k=1;k<=7;++k) addLane(k);
+            addMacros(); addModulators(); addBypass();
+            outputMode=pick(*this,main,"Output Mode","Output Mode",{"Main","Main + Aux","Aux Only"},0);
+            addPitch(); addWheels();
+            slot0=addSlots(*this,1,36); addMain(); slot37=addSlots(*this,37,64);
+        } else {
+            addBypass();
+            for (int k=1;k<=4;++k) addLane(k);
+            addMacros(); addModulators(); addPitch();
+            for (int k=5;k<=7;++k) addLane(k);
+            addWheels();
+            slot0=addSlots(*this,1,36); addMain(); slot37=addSlots(*this,37,64);
+        }
+
+        // Hidden internal state: routing, band set, slot effects, matrix.
+        if (!bands) {
+            for (int n=0;n<6;++n)
+                lanes[n].link=hidden(*this,choice(main,S(n+1)+" into "+S(n+2),{"Series","Parallel"}));
+            sumMode=hidden(*this,choice(main,"Parallel sum",{"Average","Add"},1));
+        }
+        trim=hidden(*this,add(main,"Input",-30,18,0,.1f,"dB"));
+        reduce=hidden(*this,choice(main,"Ceiling",{"Off","Soft limit"}));
+        auto percent=[&](S group,S label,float init=100.f) {
+            return hidden(*this,add(group,label,0,100,init,.1f,"%"));
+        };
         for(int n=0;n<7;++n)
         {
             auto& lane=lanes[n];
             const S group=names[n];
+            // Reference default band set: bands 2, 3 and 4 (splits 2 and 3).
+            const bool enabled=!(bands && (n==1 || n==5));
+            lane.status=hidden(*this,choice(group,"Enabled",{"Off","On"},enabled?1:0));
             for(int j=0;j<3;++j) {
                 const S slot=S::charToString("ABC"[j])+S(" ");
-                lane.type[j]=choice(group,slot+"Effect",{
+                lane.type[j]=hidden(*this,choice(group,slot+"Effect",{
                     "Off","Saturate","Fold","Crush","Low pass","High pass","Band pass","Notch",
                     "Bell","Tilt","Compress","Gate","Transient","Stereo","Auto pan","Tremolo",
                     "Chorus","Flanger","Phaser","Delay","Ping pong","Haas","Comb","Limiter",
-                    "Disperse","Ring mod","Tape stop"});
+                    "Disperse","Ring mod","Tape stop"}));
                 lane.param[j*3]=percent(group,slot+"Amount",50);
                 lane.param[j*3+1]=percent(group,slot+"Color",50);
                 lane.param[j*3+2]=percent(group,slot+"Mix");
             }
+            lane.order=hidden(*this,choice(group,"Order",{"A B C","C B A"}));
         }
-        for(int n=0;n<7;++n) {
-            auto& lane=lanes[n];
-            const S group="Mixer "+S(1+n/2);
-            const S label=names[n]+" ";
-            bool band=bands && n>0 && n<6;
-            // The measured initial three-way response uses splits 2 and 3.
-            int startMode=(band && (n==1 || n==5)) ? 0 : 1;
-            lane.status=choice(group,label+"Mode",!bands||band?
-                juce::StringArray{"Off","On","Mute","Solo"}:juce::StringArray{"Off","On"},startMode);
-            lane.param[9]=add(group,label+"Gain",-90,10,0,.1f,"dB");
-            lane.param[10]=add(group,label+"Pan",-100,100,0,.1f,"%");
-            lane.param[11]=percent(group,label+"Mix");
-            if (band) lane.link=percent(group,label+"Post");
-            lane.order=choice(group,label+"Order",{"A B C","C B A"});
-        }
-        for (int i=0;i<8;++i) macro[i]=percent("Macros","Macro "+S(i+1),0.f);
-        for(int i=0;i<2;++i) {
-            auto& l=lfo[i];
-            S label="LFO "+S(i+1)+" ";
-            l.shape=choice("Motion",label+"Shape",{"Sine","Triangle","Square","Rise","Fall","Random"});
-            l.rate=add("Motion",label+"Rate",.1f,50,1,.01f,"Hz",2);
-            l.clock=choice("Motion",label+"Clock",{"Free","1/32","1/16 T","1/16","1/8 T","1/8","1/8 D","1/4","1/2","1 bar","2 bars"});
-            l.phase=add("Motion",label+"Phase",-180,180,0,1,"deg");
-            l.depth=percent("Motion",label+"Depth");
-            l.trigger=choice("Motion",label+"Reset",{"Off","Env "+S(i+1)});
-            auto& d=detector[i];
-            label="Env "+S(i+1)+" ";
-            d.attack=add("Detection",label+"Attack",.1f,2500,i?100.f:5.f,.1f,"ms",50);
-            d.decay=add("Detection",label+"Decay",1,2500,100,1,"ms",200);
-            d.sustain=percent("Detection",label+"Sustain",i?0.f:100.f);
-            d.release=add("Detection",label+"Release",1,5000,i?300.f:100.f,1,"ms",250);
-            d.threshold=add("Detection",label+"Thresh",-80,0,-20,.1f,"dB");
-            d.sensitivity=add("Detection",label+"Follow",-24,42,6,.1f,"dB");
-        }
+        juce::StringArray sources{"Off","Macro 1","Macro 2","Macro 3","Macro 4","Macro 5","Macro 6","Macro 7","Macro 8",
+                                  "LFO 1","LFO 2","Env 1","Env 2","Follow 1","Follow 2"};
+        for (int i=1;i<=64;++i) sources.add("Slot "+S(i));
         for (int i=0;i<12;++i) {
             auto& r=routes[i];
             S tab="Matrix "+S(i/3+1), label=S(i+1)+" ";
-            r.source=choice(tab,label+"Source",{"Off","Macro 1","Macro 2","Macro 3","Macro 4",
-                "Macro 5","Macro 6","Macro 7","Macro 8","LFO 1","LFO 2","Env 1","Env 2",
-                "Follow 1","Follow 2"});
-            r.target=choice(tab,label+"Lane",names);
-            r.dest=choice(tab,label+"Target",{"A Amount","A Color","A Mix","B Amount","B Color",
-                "B Mix","C Amount","C Color","C Mix","Gain","Pan","Mix"});
-            r.depth=add(tab,label+"Depth",-100,100,0,.1f,"%");
+            r.source=hidden(*this,choice(tab,label+"Source",sources));
+            r.target=hidden(*this,choice(tab,label+"Lane",names));
+            r.dest=hidden(*this,choice(tab,label+"Target",{"A Amount","A Color","A Mix","B Amount","B Color",
+                "B Mix","C Amount","C Color","C Mix","Gain","Pan","Mix"}));
+            r.depth=hidden(*this,add(tab,label+"Depth",-100,100,0,.1f,"%"));
         }
     }
+
+    int slotControl(int i) const { return i<36 ? slot0+i : slot37+(i-36); }
+
+    // Multipass keeps adjacent active split points at least 0.014 apart in the
+    // normalised domain. The split being changed yields: it is clamped against
+    // the current effective values of its active neighbours, which stay put
+    // (measured: split 2 at 100% with split 3 at 3 kHz settles at 2785.5 Hz and
+    // split 3 still reads 3.00 kHz; split 3 at 0% reads 269 Hz; null -148 dBFS).
+    // Split s is active when band s+1 and a higher enabled band are enabled.
+    static constexpr float splitGap=.014f;
+    static float splitNorm(float hz) { return float(std::log(double(hz)/60.)/std::log(200.)); }
+    bool bandOn(int b) const { return p(lanes[b].status)>.5f; }
+    float effNorm[4]{-1.f,-1.f,-1.f,-1.f}, ownNorm[4]{-2.f,-2.f,-2.f,-2.f};
+    float neighbourBound(int s,bool upper) const
+    {
+        int list[5], n=0;
+        for (int b=1;b<=5;++b) if (bandOn(b)) list[n++]=b;
+        int at=-1;
+        for (int i=0;i<n-1;++i) if (list[i]==s+1) at=i;
+        if (at<0) return upper ? 1e9f : -1e9f;
+        auto eff=[&](int k){ return effNorm[k]>=0.f ? effNorm[k] : splitNorm(p(crossover[k])); };
+        if (!upper) return at>0 ? eff(list[at-1]-1)+splitGap : -1e9f;
+        return at<n-2 ? eff(list[at+1]-1)-splitGap : 1e9f;
+    }
+    float effectiveSplit(int s,float own) const
+    {
+        if (!bands) return own;
+        return std::max(neighbourBound(s,false),std::min(own,neighbourBound(s,true)));
+    }
+    void trackSplits()
+    {
+        bool first=effNorm[0]<0.f;
+        if (first) for (int s=0;s<4;++s) effNorm[s]=ownNorm[s]=splitNorm(p(crossover[s]));
+        for (int s=0;s<4;++s) {
+            const float own=splitNorm(p(crossover[s]));
+            if (first || std::abs(own-ownNorm[s])>1e-6f) { ownNorm[s]=own; effNorm[s]=effectiveSplit(s,own); }
+        }
+    }
+    // The clamp happens when a split is set (host or editor), in that order.
+    struct SplitWatch final : juce::AudioProcessorParameter::Listener
+    {
+        Rack* rack=nullptr; int s=0;
+        void parameterValueChanged(int,float norm) override
+        {
+            if (rack->effNorm[0]<0.f) return;
+            rack->ownNorm[s]=norm;
+            rack->effNorm[s]=rack->effectiveSplit(s,norm);
+        }
+        void parameterGestureChanged(int,bool) override {}
+    } splitWatch[4];
+    bool watching=false;
+    // Effective crossover frequency of split s (0-based), for DSP and visuals.
+    float splitFrequency(int s) const { return float(hosttext::splitHz(double(effNorm[s]<0.f ? effectiveSplit(s,splitNorm(p(crossover[s]))) : effNorm[s]))); }
 
     void prepare(double rate,int) override
     {
         sr=float(rate);
         viewRate.store(sr,std::memory_order_relaxed);
+        if (bands && !watching) {
+            // Parameters outlive nothing here: the processor destroys them first,
+            // so the listeners are never removed explicitly.
+            for (int i=0;i<4;++i) if (auto* param=at(crossover[i]).parameter) {
+                splitWatch[i].rack=this; splitWatch[i].s=i; param->addListener(&splitWatch[i]); watching=true;
+            }
+            trackSplits();
+        }
         firstUpdate=true;
+        sleep.reset();
         count=0;
         for(auto& s:split) s={};
         for(auto& lane:lanes) for(auto& u:lane.unit) u.prepare(sr);
         for(int i=0;i<2;++i) {
             auto& d=detector[i];
-            d.value=d.peak=d.followIn=0.f;
-            d.rising=d.high=d.trigger=false;
-            lfo[i].seed=981u+107u*i;
-            lfo[i].cursor=0;
-            lfo[i].stepRandom();
+            d.value=d.follower=0.f;
+            d.rising=d.high=false;
+            lfo[i].seed=981u+107u*unsigned(i);
+            lfo[i].cursor=0; lfo[i].high=false;
+            lfo[i].previous=lfo[i].stepRandom(); lfo[i].next=lfo[i].stepRandom();
         }
     }
 
+    float level=0;
     void update(float beats,int block)
     {
         const float dt=float(block)/sr;
         const float c=firstUpdate?1.f:1.f-std::exp(-dt*350.f);
         inputLevel+=c*(gainDb(p(trim))-inputLevel);
-        outputLevel+=c*(gainDb(p(master))-outputLevel);
-        masterMix+=c*(p(blendId)*.01f-masterMix);
+        outputLevel+=c*(hosttext::gainAmp(p(master))-outputLevel);
+        masterMix+=c*(p(blendId)-masterMix);
         protection=p(reduce)>.5f;
-        average=bands || p(sumMode)<.5f;
-        float sources[15]{};
-        for(int i=0;i<8;++i) sources[i+1]=p(macro[i])*.01f;
+        average=!bands && p(sumMode)<.5f;
+        silent=bands && hosttext::index(p(outputMode),3)==2;
+        float sources[15+64]{};
+        for(int i=0;i<8;++i) sources[i+1]=p(macro[i]);
         for(int i=0;i<2;++i) {
             auto& d=detector[i];
-            sources[9+i]=lfo[i].next(*this,beats,dt,d.trigger);
-            sources[11+i]=d.value;
-            sources[13+i]=clip(d.followIn*d.scale);
-            d.trigger=false;
+            sources[9+i]=lfo[i].tick(*this,beats,dt,level);
+            sources[11+i]=d.value*d.depth;
+            sources[13+i]=clip(d.follower*d.depth);
         }
+        for(int i=0;i<64;++i) sources[15+i]=p(slotControl(i));
         for(auto& lane:lanes) for(float& v:lane.mod) v=0;
         for(auto& r:routes) {
             int src=int(p(r.source));
             if(src) lanes[int(p(r.target))].mod[int(p(r.dest))]+=sources[src]*p(r.depth)*.01f;
         }
-        solo=false;
+        solo=bandSolo=false;
         int newCount=0;
         bool changed=false;
         for(int n=0;n<7;++n)
         {
             auto& lane=lanes[n];
-            int next=int(p(lane.status));
-            if((next==0)!=(lane.mode==0)) {
-                if (bands && n>0 && n<6) changed=true;
+            const bool on=p(lane.status)>.5f;
+            const bool band=bands && n>0 && n<6;
+            if(on!=lane.on) {
+                if (band) changed=true;
                 for(auto& u:lane.unit) u.reset(empty);
             }
-            lane.mode=next;
-            if (next==3) solo=true;
-            if (bands && n>0 && n<6 && next) active[newCount++]=n;
+            lane.on=on;
+            lane.muted=p(lane.muteId)>.5f;
+            lane.soloed=on && p(lane.soloId)>.5f;
+            if (lane.soloed) { solo=true; if (band) bandSolo=true; }
+            if (band && on) active[newCount++]=n;
             lane.parallel=!bands && n<6 && p(lane.link)>.5f;
-            if(!next) continue;
+            if(!on) continue;
             lane.reverse=p(lane.order)>.5f;
-            if(bands && n>0 && n<6) lane.send+=c*(p(lane.link)*.01f-lane.send);
+            if(band) lane.send+=c*(clip(p(lane.postId))-lane.send);
             for(int j=0;j<12;++j) {
                 float v=p(lane.param[j]);
-                if(j==9) v=std::clamp(v+lane.mod[j]*24.f,-90.f,10.f);
-                else if(j==10) v=std::clamp(v*.01f+lane.mod[j],-1.f,1.f);
+                if(j==9) v=clip(v+lane.mod[j]);
+                else if(j==10) v=clip(v+.5f*lane.mod[j]);
+                else if(j==11) v=clip(v+lane.mod[j]);
                 else v=clip(v*.01f+lane.mod[j]);
-                lane.value[j]+=c*(v-lane.value[j]);
+                lane.value[j]= c>=1.f ? v : lane.value[j]+c*(v-lane.value[j]);
             }
-            const float gain=lane.value[9]<=-89.99f?0.f:gainDb(lane.value[9]);
-            const float angle=(lane.value[10]+1.f)*pi*.25f;
-            lane.left=gain*(lane.value[10]==0.f?1.f:1.414213562f*std::max(0.f,std::cos(angle)));
-            lane.right=gain*(lane.value[10]==0.f?1.f:1.414213562f*std::sin(angle));
+            // Coefficients computed in double and rounded once (closest to the
+            // reference's per-sample results in a float op-order search).
+            const double gain=lane.value[9]==hosttext::gainUnity ? 1. : hosttext::gainAmpD(lane.value[9]);
+            const float pan=lane.value[10];
+            if (pan==.5f) lane.left=lane.right=float(gain);
+            else {
+                const double angle=double(pan)*1.5707963267948966;
+                lane.left=float(gain*1.4142135623730951*std::max(0.,std::cos(angle)));
+                lane.right=float(gain*1.4142135623730951*std::sin(angle));
+            }
             lane.wet=lane.value[11];
             for(int j=0;j<3;++j) {
                 float* v=lane.value+3*j;
@@ -503,20 +667,24 @@ struct Rack final : Engine
         }
         count=newCount;
         if (bands) {
-            float last=59.f;
+            trackSplits();
             for(int i=0;i<count-1;++i) {
                 auto& s=split[i];
                 if(changed) s={};
-                float cut=std::clamp(p(crossover[active[i]-1]),last+1.f,12000.f-(count-2-i));
-                last=cut;
-                s.g+=(changed?1.f:c)*(coeff(cut,sr)-s.g);
+                const double cut=splitFrequency(active[i]-1);
+                const double target=std::tan(3.14159265358979323846*std::min(cut/double(sr),.46));
+                s.g+=(changed||firstUpdate?1.:double(c))*(target-s.g);
             }
         }
         firstUpdate=false;
     }
+    // Multipass-style: Pre FX, crossover into the enabled bands, Post FX sends.
     Pair multiband(Pair x)
     {
-        Pair residual=lanes[0].tick(x), parts[5]{}, dry=x;
+        auto& pre=lanes[0];
+        auto& post=lanes[6];
+        const Pair preOut = pre.muted ? Pair{} : pre.tick(x);
+        PairD residual(preOut), parts[5]{}, dry(x);
         for(int i=0;i<count-1;++i) {
             auto& s=split[i];
             // Later cuts introduce phase rotation. Apply the same all-pass to
@@ -526,33 +694,54 @@ struct Rack final : Engine
             parts[i]=s.cut(residual);
         }
         if (count>0) parts[count-1]=residual;
-        Pair post{}, direct{};
+        if (pre.soloed && !bandSolo) return x*(1.f-masterMix)+preOut*(masterMix*outputLevel);
+        PairD sends{}, direct{};
         for(int i=0;i<count;++i) {
             auto& lane=lanes[active[i]];
-            if (lane.mode==2 || (solo && lane.mode!=3)) continue;
-            Pair y=lane.tick(parts[i]);
-            post=post+y*lane.send;
-            direct=direct+y*(1.f-lane.send);
+            if (lane.muted || (bandSolo && !lane.soloed)) continue;
+            const PairD y(lane.tick(parts[i].f()));
+            sends=sends+y*double(lane.send);
+            direct=direct+y*(1.-double(lane.send));
         }
-        return blend(dry,lanes[6].tick(post)+direct,masterMix);
+        const PairD wet=(post.muted ? PairD{} : PairD(post.tick(sends.f())))+direct;
+        const double m=masterMix, gm=double(masterMix)*double(outputLevel);
+        return (dry*(1.-m)+wet*gm).f();
     }
+    // Snap Heap-style: lanes in series; adjacent parallel links form groups that
+    // are summed. A disabled lane passes dry. Muted lanes and, under solo,
+    // non-soloed lanes are excluded: a single excluded lane passes dry, an
+    // excluded member of a parallel group drops out of the sum, and a parallel
+    // group with every member excluded passes dry. Measured quirk of the
+    // reference, reproduced here: once a parallel group whose FIRST lane is
+    // excluded has produced output from another member, every later fully
+    // excluded parallel group outputs silence instead of dry (27 cases, see
+    // Rack-QA.md).
     Pair series(Pair x)
     {
         Pair y=x;
+        bool silenceExcludedGroups=false;
         for (int i=0;i<7;) {
+            const int first=i;
             Pair sum{};
-            int enabled=0;
+            int members=0, included=0;
             bool next;
             do {
                 auto& lane=lanes[i++];
                 next=lane.parallel;
-                if(lane.mode==0 || (solo && lane.mode!=3)) continue;
+                ++members;
+                if (!lane.on) { sum=sum+y; ++included; continue; }
+                if (lane.muted || (solo && !lane.soloed)) continue;
                 sum=sum+lane.tick(y);
-                ++enabled;
+                ++included;
             } while(next && i<7);
-            if(enabled) y=average?sum*(1.f/enabled):sum;
+            const auto excluded=[&](int n){ const auto& l=lanes[n]; return l.on && (l.muted || (solo && !l.soloed)); };
+            if (included==0) y = (members>1 && silenceExcludedGroups) ? Pair{} : y;
+            else {
+                y=average&&included>1 ? sum*(1.f/float(included)) : sum;
+                if (members>1 && excluded(first)) silenceExcludedGroups=true;
+            }
         }
-        return blend(x,y,masterMix);
+        return x*(1.f-masterMix)+y*(masterMix*outputLevel);
     }
     void process(juce::AudioBuffer<float>& audio,juce::MidiBuffer&,double bpm) override
     {
@@ -561,18 +750,33 @@ struct Rack final : Engine
         for(auto& d:detector) d.configure(*this);
         float* l=audio.getWritePointer(0);
         float* r=audio.getWritePointer(1);
-        for(int start=0;start<audio.getNumSamples();start+=16) {
-            int end=std::min(start+16,audio.getNumSamples());
-            update(beats,end-start);
-            for(int i=start;i<end;++i) {
-                Pair in{l[i]*inputLevel,r[i]*inputLevel};
-                for(auto& d:detector) d.tick(in.peak());
-                auto out=(bands?multiband(in):series(in))*outputLevel;
-                if(protection) out={std::tanh(out.l),std::tanh(out.r)};
-                l[i]=out.l;
-                r[i]=out.r;
+        // 64-sample sub-blocks from the host block start, with the references'
+        // tail sleep: exact zeros once input and output stay below 2^-20.
+        for(int sub=0;sub<audio.getNumSamples();sub+=pw::TailSleep::block) {
+            const int len=std::min(int(pw::TailSleep::block),audio.getNumSamples()-sub);
+            const float inPeak=pw::TailSleep::peak(audio,sub,len);
+            if (sleep.skip(audio,sub,len)) { for(int c=0;c<len;c+=16) update(beats,std::min(16,len-c)); continue; }
+            for(int start=sub;start<sub+len;start+=16) {
+                const int end=std::min(start+16,sub+len);
+                update(beats,end-start);
+                for(int i=start;i<end;++i) {
+                    Pair in{l[i]*inputLevel,r[i]*inputLevel};
+                    level=in.peak();
+                    for(auto& d:detector) d.tick(in);
+                    auto out=bands?multiband(in):series(in);
+                    if(protection) out={std::tanh(out.l),std::tanh(out.r)};
+                    if(silent) out={};
+                    l[i]=out.l;
+                    r[i]=out.r;
+                }
             }
+            if (sleep.after(inPeak,audio,sub,len)) clearTails();
         }
     }
+    pw::TailSleep sleep;
+    void clearTails()
+    {
+        for(auto& s:split) { const double g=s.g; s={}; s.g=g; }
+        for(auto& lane:lanes) for(auto& u:lane.unit) u.reset(u.mode);
+    }
 };
-

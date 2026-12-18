@@ -2,20 +2,53 @@
 
 namespace pwvis
 {
-inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, int page)
+// Orbit (id 6). Paint reads only parameter atomics (Engine::p), the control
+// metadata and Engine::viewRate. It never touches voices, sample data or audio.
+// Editor pages are the control groups in order of first appearance (as in
+// Editor.h). Map the page's group name to this visual's layout, so a change in
+// control order cannot show the wrong panel.
+inline int orbitLayout(const Engine& e, int page)
 {
+    static const juce::StringArray layouts { "Generator 1","Generator 2","Generator 3","Cross mod","Envelopes","Voice",
+        "Sample","Lane 1","Lane 2","Lane 3","LFOs","Macros","Matrix 1","Matrix 2","Matrix 3","Mixer",
+        "Automation 1","Automation 2","Automation 3","Automation 4","Automation 5","Automation 6","Automation 7","Automation 8" };
+    int seen=0;
+    for (size_t k=0;k<e.controls.size();++k) {
+        const auto& group=e.controls[k].group;
+        bool first=true;
+        for (size_t j=0;j<k && first;++j) first=e.controls[j].group!=group;
+        if (!first) continue;
+        if (seen++==page) return layouts.indexOf(group);
+    }
+    return -1;
+}
+inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, int editorPage)
+{
+    const int page=orbitLayout(e,editorPage);
     using S = juce::String;
     constexpr int right = juce::Justification::centredRight;
     constexpr int centre = juce::Justification::centred;
     // Only constructor-assigned control indices are read from the instrument.
     const auto& o = static_cast<const Orbit&>(e);
     auto p = [&](int index) { return e.p(index); };
-    auto opt = [&](int index) { return e.controls[size_t(index)].options[int(p(index))]; };
+    // The DSP rounds stepped and choice controls; do the same here.
+    auto ip = [&](int index) { return int(std::lround(p(index))); };
+    // Readouts use the knob's own display text so the two never disagree.
+    auto txt = [&](int index) { return controlText(e, index); };
+    auto opt = [&](int index) {
+        const auto& c = e.controls[size_t(index)];
+        return c.options[juce::jlimit(0, c.options.size() - 1, ip(index))];
+    };
     auto pct = [](float f) { return S(100.f*f, 1) + "%"; };
     auto timeText = [](float ms) { return ms < 1000 ? S(ms,ms < 10 ? 1 : 0)+" ms" : S(ms*.001f,2)+" s"; };
+    auto hzText = [](float f) { return std::abs(f) < 1000 ? S(f,2)+" Hz" : S(f*.001f,2)+" kHz"; };
+    double rate = e.viewRate.load(std::memory_order_relaxed);
+    if (!(rate >= 8000 && rate <= 768000)) rate = 48000;
+    const float sr = float(rate);
+
     auto title = [&](int x,int w,S name,S detail) {
-        label(g,name,x,9,w/2,18,white,13.f,juce::Justification::centredLeft,true);
-        label(g,detail,x+w/2,9,w-w/2,18,accent,13.f,right);
+        label(g,name,x,9,w*3/5,18,white,13.f,juce::Justification::centredLeft,true);
+        label(g,detail,x+w*3/5,9,w-w*3/5,18,accent,13.f,right);
     };
     auto foot = [&](int x,int w,S l,S r) {
         label(g,l,x,172,w/2,20,muted,12.f);
@@ -28,21 +61,29 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         }
         for(int k=0;k<=4;++k) line(g,float(x),39.f+31*k,float(x+w),39.f+31*k,k==2?muted.withAlpha(.32f):grid);
     };
-    auto trace = [&](int x,int w,auto value,juce::Colour ink,float stroke=1.8f) {
+    // y = 101 - 60 * value. Values are clamped to `limit`; pass a limit above 1
+    // together with a clip region to let a curve leave the frame instead of
+    // running flat along its edge.
+    auto trace = [&](int x,int w,auto value,juce::Colour ink,float stroke=1.8f,float limit=1.f) {
         juce::Path path;
+        path.preallocateSpace(3*(2*w+2));
         for(int k=0;k<=2*w;++k) {
-            float y=101-60*Orbit::clip(value(float(k)/(2*w)),-1.f,1.f);
+            float v=value(float(k)/(2*w));
+            if(!std::isfinite(v)) v=0;
+            float y=101-60*Orbit::clip(v,-limit,limit);
             if(!k) path.startNewSubPath(float(x),y);
             else path.lineTo(x+k*.5f,y);
         }
         g.setColour(ink.withMultipliedAlpha(.11f));
-        g.strokePath(path,juce::PathStrokeType(stroke+4,juce::PathStrokeType::curved));
+        g.strokePath(path,juce::PathStrokeType(stroke+4,juce::PathStrokeType::beveled));
         g.setColour(ink);
-        g.strokePath(path,juce::PathStrokeType(stroke,juce::PathStrokeType::curved));
+        g.strokePath(path,juce::PathStrokeType(stroke,juce::PathStrokeType::beveled));
     };
     auto envelope = [&](int x,int idx,S name) {
-        const float a=p(idx), d=p(idx+1), s=p(idx+2), r=p(idx+3);
-        title(x,338,name,"Sustain  "+pct(s));
+        const float a=p(idx), s=p(idx+2), r=p(idx+3);
+        // At full sustain the DSP enters sustain straight after the attack.
+        const float d=s>=1?0.f:p(idx+1);
+        title(x,338,name,"Sustain  "+txt(idx+2));
         graph(x,338);
         // Include a 250 ms sustain interval for the note-off preview.
         const float scale=338/(a+d+r+250);
@@ -60,17 +101,16 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             line(g,xs[j],ys[j],xs[j],162,accent.withAlpha(.35f));
             dot(g,xs[j],ys[j],3,white);
         }
-        foot(x,338,"A   "+timeText(a),"R   "+timeText(r));
-        label(g,"D   "+timeText(d),x+109,172,120,20,muted,12.f,centre);
+        foot(x,338,"A   "+txt(idx),"R   "+txt(idx+3));
+        label(g,"D   "+txt(idx+1),x+104,172,130,20,muted,12.f,centre);
     };
-    auto region = [&](int x,int w,int k) {
+    auto region = [&](int x,int w,int k,S name) {
         const int b=o.sample;
         float start=p(b+1), stop=std::min(1.f,start+p(b+2));
-        const bool table=k>=0 && p(k)==6;
-        const bool grains=k>=0 && p(k)==10;
+        const bool table=k>=0 && ip(k)==6;
+        const bool grains=k>=0 && ip(k)==10;
         if(table) { start=0; stop=1; }
-        title(x,w,table?"FRAME POSITION":grains?"GRAIN POSITION":"SAMPLE REGION",
-              table?opt(b+10)+" samples":grains?timeText(p(b+4)):opt(b+3));
+        title(x,w,name,table?opt(b+10)+" samples / frame":grains?"Grain  "+txt(b+4):opt(b+3));
         graph(x,w);
         float lo=x+w*start,hi=x+w*stop;
         g.setColour(accent.withAlpha(.16f));
@@ -85,20 +125,29 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             }
             line(g,mid,39,mid,163,white,2);
             dot(g,mid,101,4,white);
-            label(g,table?"Frame   "+pct(p(k+2)):"Spray   "+pct(p(b+6)),x,45,w,20,white,13,centre);
-        } else label(g,"Root   MIDI "+S(int(p(b))),x,55,w,20,white,13,centre);
-        foot(x,w,pct(start),pct(stop));
+        }
+        // Backing plate so the readout stays legible over the region edges.
+        const int ty=table || grains?45:55;
+        g.setColour(bg.withAlpha(.88f));
+        g.fillRoundedRectangle(x+w*.5f-66,float(ty),132.f,20.f,4.f);
+        label(g,table?"Frame   "+txt(k+2):grains?"Spray   "+txt(b+6):"Root note   "+txt(b),x,ty,w,20,white,13,centre);
+        if(table) foot(x,w,"First frame","Last frame");
+        else foot(x,w,"Start   "+txt(b+1),"Length   "+txt(b+2));
     };
     if(page<=2 && page>=0) {
-        const int b=o.osc[page], type=int(p(b));
+        const int b=o.osc[page], type=ip(b);
         const float shape=p(b+2);
-        const float f=Orbit::hz(60+p(o.voice+4)+.01f*p(o.wheels)*p(o.voice+5)+p(b+4)+p(b+5)*.01f)*p(b+6)+p(b+7);
-        if(type==6 || type>=9) region(18,442,b);
+        const S head="GEN "+S(page+1)+"   /   "+opt(b).toUpperCase();
+        // Generator frequency for a held MIDI 60, before modulation; the DSP
+        // limits it to +/-0.48 of the sample rate.
+        const float f=Orbit::clip(Orbit::hz(60+120*(p(o.masterPitch)-.5f)+Orbit::clip(2*(p(o.pitchWheel)-.5f),-1,1)*p(o.bendRange)
+                                            +p(b+4)+p(b+5)*.01f)*p(b+6)+p(b+7),-.48f*sr,.48f*sr);
+        if(type==6 || type>=9) region(18,442,b,head);
         else {
-            title(18,442,"GEN "+S(page+1)+"   /   "+opt(b).toUpperCase(),type?"Shape   "+pct(shape):S());
+            title(18,442,head,type?"Shape   "+txt(b+2):S());
             graph(18,442);
             if(type>=1 && type<=5) {
-                const int n=int(p(b+8));
+                const int n=ip(b+8);
                 const float detune=p(b+9);
                 auto wave=[&](float ratio, juce::Colour ink,float weight) {
                     trace(18,442,[&](float t) {
@@ -108,89 +157,128 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
                 for(int j=0;j<n && n>1;++j)
                     wave(std::exp2((2.f*j/(n-1)-1)*detune/1200),accent.withAlpha(.34f),1);
                 wave(1,accent,2);
-                foot(18,442,"Base at MIDI 60   "+S(f,2)+" Hz",S(n)+"x unison   /   "+S(detune,1)+" ct");
+                foot(18,442,"MIDI 60   "+hzText(f),S(n)+"x unison   /   "+txt(b+9));
             } else if(type==7 || type==8) {
                 // Fixed example noise, independent of the instrument's random generator.
                 uint32_t seed=27;
+                auto rnd=[&] { seed^=seed<<13; seed^=seed>>17; seed^=seed<<5; return float(seed>>8)/8388608.f-1; };
                 float v=0,prev=0,target=0;
+                int step=-1;
                 const float c=std::exp2(-shape*8);
+                // Settle the one-pole so the preview starts at its running level.
+                if(type==7) for(int j=0;j<1024;++j) v+=c*(rnd()-v);
                 trace(18,442,[&](float t) {
-                    seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
-                    float rnd=float(seed>>8)/8388608.f-1;
-                    if(type==7) {v+=c*(rnd-v);return .65f*v*std::sqrt((2-c)/c);}
-                    const float phase=Orbit::frac(t*13);
-                    if(phase<13.f/884) {prev=target;target=rnd;}
+                    if(type==7) {v+=c*(rnd()-v);return .65f*v*std::sqrt((2-c)/c);}
+                    // Thirteen cycles, a new random target at each cycle start.
+                    const float cycles=t*13;
+                    const int now=std::min(12,int(cycles));
+                    if(now!=step) {step=now;prev=target;target=rnd();}
+                    const float phase=cycles-now;
                     float u=shape>0?Orbit::clip(phase/shape):1;
-                    return prev+(target-prev)*u*u*(3-2*u);
+                    return .94f*(prev+(target-prev)*u*u*(3-2*u));
                 },accent,1.35f);
-                foot(18,442,"Example sequence",type==7?"Noise colour":"Step smoothing");
+                foot(18,442,"Example sequence",type==7?(shape<.01f?"White":"Low-passed noise"):"Step smoothing");
             } else label(g,"Select a source to enable this generator",18,65,442,24,muted,14,centre);
         }
         line(g,479,15,479,187,grid);
         title(498,224,"ROUTING","Output");
         for(int i=0;i<3;++i) {
             int idx=o.osc[i], y=51+49*i;
-            auto ink=i==page?accent:p(idx)>0?white:muted;
-            label(g,S(i+1)+"   "+opt(idx),498,y-10,91,20,ink,13);
+            auto ink=i==page?accent:ip(idx)>0?white:muted;
+            label(g,S(i+1)+"   "+opt(idx),498,y-10,96,20,ink,13);
             label(g,opt(idx+3),640,y-10,82,20,ink,13,right);
-            line(g,591,float(y),640,float(y),ink.withAlpha(.55f));
-            dot(g,640,float(y),2.5f,ink);
+            line(g,598,float(y),632,float(y),ink.withAlpha(.55f));
+            dot(g,632,float(y),2.5f,ink);
             line(g,498,y+16.f,722,y+16.f,grid,2);
-            if(p(idx)>0) line(g,498,y+16.f,498+112*p(idx+1),y+16.f,ink,2);
+            if(ip(idx)>0) line(g,498,y+16.f,498+112*p(idx+1),y+16.f,ink,2);
         }
     } else if(page==4) {
         envelope(18,o.env,"AMPLITUDE");
         envelope(384,o.env+4,"MODULATION");
     } else if(page==5) {
         const int b=o.voice;
-        title(18,338,"VOICE LIMIT",S(int(p(b)))+" / "+S(Orbit::poly));
+        title(18,338,"VOICE LIMIT",txt(b)+" / "+S(Orbit::poly));
         for(int i=0;i<Orbit::poly;++i) {
-            g.setColour(i<p(b)?accent:grid);
+            g.setColour(i<ip(b)?accent:grid);
             g.fillRoundedRectangle(18.f+21.3f*(i%16),37.f+14*(i/16),18.f,11.f,2.f);
         }
-        const float vel=p(b+6);
+        // Voice gain = 1 - Velocity * (1 - note velocity).
+        const float vel=p(o.velocitySens);
         line(g,18,161,356,161,grid);
+        line(g,18,105,356,105,grid);
         line(g,18,161-56*(1-vel),356,105,accent,2);
-        foot(18,338,"Velocity  0","127");
+        label(g,"Velocity sensitivity   "+txt(o.velocitySens),18,108,338,18,white,12.f);
+        foot(18,338,"Note velocity  0","127");
         envelope(384,o.env,"AMPLITUDE");
     } else if(page==6) {
-        region(18,338,-1);
-        int n=int(p(o.sample+5));
-        title(384,338,"GRAIN OVERLAP",timeText(p(o.sample+4)));
+        region(18,338,-1,"SAMPLE REGION");
+        int n=std::max(1,ip(o.sample+5));
+        title(384,338,"GRAIN OVERLAP",txt(o.sample+4));
         graph(384,338);
         for(int j=0;j<n;++j)
             trace(384,338,[&](float t) {return -1.f+.96f*(1-std::cos(Orbit::tau*Orbit::clip(t*(2-1.f/n)-float(j)/n)));},
                   j==0?accent:white.withAlpha(.48f),j==0?2.f:1.2f);
         foot(384,338,S(n)+"x density","Interval   "+timeText(p(o.sample+4)/n));
     } else if(page>=7 && page<=9) {
-        const int b=o.lane[page-7],filter=int(p(b)),drive=int(p(b+4));
-        const float cutoff=p(b+1), q=p(b+2), boost=juce::Decibels::decibelsToGain(p(b+5)), bias=p(b+6);
-        title(18,338,"FILTER   /   "+opt(b).toUpperCase(),S(cutoff,0)+" Hz");
-        graph(18,338);
-        // Small-signal SVF response at MIDI 60, using a 48 kHz reference.
-        const float fc=std::tan(Orbit::tau*.5f*cutoff/48000);
-        trace(18,338,[&](float t){
-            if(!filter || filter==5) return 0.f;
-            float r=std::tan(Orbit::tau*.5f*20*std::exp2(t*std::log2(1000.f))/48000)/fc;
-            float a=1-r*r, c=r/q;
-            float num=(filter==2 || filter==7)?r*r:filter==3?r:filter==4?std::abs(a):1.f;
-            return (filter>=6?2.f:1.f)*20*std::log10(std::max(.00001f,num/std::sqrt(a*a+c*c)))/36;
-        },filter?accent:muted);
+        const int b=o.lane[page-7],filter=ip(b),drive=ip(b+4);
+        const float cutoff=p(b+1), q=Orbit::clip(p(b+2),.5f,15), boost=juce::Decibels::decibelsToGain(Orbit::clip(p(b+5),0,48)), bias=p(b+6);
+        title(18,338,"LANE "+S(page-6)+"   /   "+opt(b).toUpperCase(),filter?txt(b+1):S());
+        // Frequency grid: decades, 20 Hz to 20 kHz. Level grid: 0, +/-12, +/-24, +/-36 dB.
+        auto fx=[](float hz) { return 18+338*std::log10(hz/20)/3; };
+        for(float hz:{20.f,50.f,100.f,200.f,500.f,1000.f,2000.f,5000.f,10000.f,20000.f}) {
+            bool decade=hz==100 || hz==1000 || hz==10000;
+            line(g,fx(hz),39,fx(hz),163,decade?muted.withAlpha(.32f):grid);
+        }
+        for(int k=-3;k<=3;++k) line(g,18,101-20.f*k,356,101-20.f*k,k==0?muted.withAlpha(.32f):grid);
+        if(filter!=5) {
+            label(g,"+24 dB",20,53,50,14,muted.withAlpha(.8f),10.f);
+            label(g,"-24 dB",20,133,50,14,muted.withAlpha(.8f),10.f);
+        }
+        // Small-signal response of the lane SVF at MIDI 60 (no key tracking),
+        // at the host sample rate, with the DSP's cutoff and Q limits.
+        const float fc=std::tan(Orbit::tau*.5f*Orbit::clip(cutoff/sr,.0001f,.46f));
+        const float k=1/q;
+        if(filter==5) {
+            // All pass: flat magnitude; show its phase, 0 to -360 degrees.
+            trace(18,338,[](float) {return 0.f;},muted,1.2f);
+            trace(18,338,[&](float t){
+                float hz=20*std::pow(1000.f,t);
+                float r=std::tan(Orbit::tau*.5f*Orbit::clip(hz/sr,0.f,.4999f))/fc;
+                float phase=-2*std::atan2(k*r,1-r*r);
+                return 1+2*phase/Orbit::tau;
+            },accent);
+            label(g,"Phase   0 to -360 deg",196,42,156,16,accent,11.f,right);
+        } else {
+            juce::Graphics::ScopedSaveState keep(g);
+            g.reduceClipRegion(18,39,339,125);
+            trace(18,338,[&](float t){
+                if(!filter) return 0.f;
+                float hz=20*std::pow(1000.f,t);
+                float r=std::tan(Orbit::tau*.5f*Orbit::clip(hz/sr,0.f,.4999f))/fc;
+                float a=1-r*r, c=k*r;
+                float num=(filter==2 || filter==7)?r*r:filter==3?r:filter==4?std::abs(a):1.f;
+                return (filter>=6?2.f:1.f)*20*std::log10(std::max(1e-6f,num/std::sqrt(a*a+c*c)))/36;
+            },filter?accent:muted,1.8f,1.2f);
+        }
         if(filter) {
-            float x=18+338*std::log10(cutoff/20)/3;
+            float x=fx(Orbit::clip(cutoff,20,20000));
             line(g,x,39,x,163,white.withAlpha(.45f));
         }
-        foot(18,338,"20 Hz   /   +/-36 dB","20 kHz");
-        title(384,338,"DRIVE   /   "+opt(b+4).toUpperCase(),S(p(b+5),1)+" dB");
+        label(g,"100",int(fx(100))-20,172,40,20,muted,12.f,centre);
+        label(g,"1k",int(fx(1000))-20,172,40,20,muted,12.f,centre);
+        label(g,"10k",int(fx(10000))-20,172,40,20,muted,12.f,centre);
+        label(g,"Hz",18,172,40,20,muted,12.f);
+        label(g,"20k",316,172,40,20,muted,12.f,right);
+        title(384,338,"DRIVE   /   "+opt(b+4).toUpperCase(),txt(b+5));
         graph(384,338);
         line(g,384,131,722,71,muted.withAlpha(.6f));
         trace(384,338,[&](float t){ return .5f*Orbit::drive(2*t-1,drive,boost,bias); },drive?accent:muted);
-        foot(384,338,opt(b+7),"Send   "+opt(b+10));
+        foot(384,338,opt(b+7)+"   /   Bias  "+txt(b+6),"Send   "+opt(b+8));
     } else if(page==10) {
         for(int j=0;j<2;++j) {
-            int x=18+366*j, b=o.lfo+j*4, wave=int(p(b));
+            int x=18+366*j, b=o.lfo+j*4, wave=ip(b);
             float phase=p(b+3);
-            title(x,338,"LFO "+S(j+1)+"   /   "+opt(b).toUpperCase(),p(b+2)>0?opt(b+2):S(p(b+1),2)+" Hz");
+            title(x,338,"LFO "+S(j+1)+"   /   "+opt(b).toUpperCase(),ip(b+2)>0?opt(b+2):txt(b+1));
             graph(x,338);
             trace(x,338,[&](float t) {
                 float u=Orbit::frac(t*(wave==4?8:2)+phase);
@@ -198,43 +286,46 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
                 if(wave==4) return levels[std::min(7,int(t*8))];
                 return .94f*Orbit::shapeWave(wave+1,u,0,.5f);
             },j?white:accent);
-            foot(x,338,wave==4?"Example sequence":"2 cycles",wave==4?S():"Phase   "+pct(phase));
+            foot(x,338,wave==4?"Example sequence":"2 cycles",wave==4?S():"Phase   "+txt(b+3));
         }
     } else if(page==15) {
         title(18,704,"LANE MIXER","Gain   /   Send");
         for(int i=0;i<3;++i) {
             int y=57+49*i, idx=o.lane[i];
-            bool solo=p(o.switches+2*i+1)>0, mute=p(o.switches+2*i)>0 || opt(idx+10)=="Mute";
+            bool solo=p(o.solo[i])>.5f, mute=p(o.mute[i])>.5f || opt(idx+8)=="Mute";
             auto ink=mute?muted:accent;
             label(g,"LANE "+S(i+1),18,y-10,74,20,white);
             label(g,mute?"MUTED":solo?"SOLO":"ON",100,y-10,66,20,ink);
-            float db=p(idx+9);
+            const float amp=hosttext::gainAmp(p(o.laneGain[i]));
+            float db=amp>0?Orbit::clip(20*std::log10(amp),-96,10):-96.f;
             line(g,176,float(y),531,float(y),grid,6);
-            line(g,176,float(y),176+(db+96)*355/106,float(y),ink,5);
+            if(db>-96) line(g,176,float(y),176+(db+96)*355/106,float(y),ink,5);
             line(g,498,y-8.f,498,y+8.f,white);
-            label(g,S(db,1)+" dB",540,y-10,72,20,ink,13,right);
-            label(g,opt(idx+10),625,y-10,97,20,white,13,right);
+            label(g,txt(o.laneGain[i]),536,y-10,80,20,ink,13,right);
+            label(g,opt(idx+8),625,y-10,97,20,white,13,right);
         }
     } else if(page==11 || (page>=16 && page<24)) {
         const bool macros=page==11;
         const int offset=macros?0:8*(page-16);
         int routes[8]={};
         for(int i=0;i<Orbit::routes;++i) {
-            int source=int(p(o.matrix+3*i))-(macros?10:18+offset);
+            if(p(o.matrix+3*i+2)==0) continue;
+            int source=ip(o.matrix+3*i)-(macros?10:18+offset);
             if(source>=0 && source<8) ++routes[source];
         }
-        title(18,704,macros?"MACROS":"AUTOMATION SLOTS","Assigned routes");
+        title(18,704,macros?"MACROS":"AUTOMATION SLOTS","Routes with nonzero depth");
         for(int i=0;i<8;++i) {
-            float f=.01f*p((macros?o.macro:o.automation+offset)+i);
+            const int idx=(macros?o.macro:o.automation+offset)+i;
+            float f=Orbit::clip(p(idx));
             int x=18+i*89;
-            label(g,S(macros?"M":"Slot ")+S(i+1+offset),x,34,81,18,white,13,centre);
+            label(g,S(macros?"Macro ":"Slot ")+S(i+1+offset),x,34,81,18,routes[i]?white:muted,13,centre);
             g.setColour(grid);
             g.fillRect(x+21,61,39,77);
-            g.setColour(accent.withAlpha(.6f));
+            g.setColour(accent.withAlpha(routes[i]?.6f:.3f));
             g.fillRect(x+21.f,138-77*f,39.f,77*f);
             line(g,x+21.f,138-77*f,x+60.f,138-77*f,accent,2);
-            label(g,pct(f),x,144,81,18,accent,13,centre);
-            label(g,S(routes[i])+(routes[i]==1?" route":" routes"),x,171,81,18,muted,12,centre);
+            label(g,txt(idx),x,144,81,18,accent,13,centre);
+            label(g,S(routes[i])+(routes[i]==1?" route":" routes"),x,171,81,18,routes[i]?white:muted,12,centre);
         }
     } else if(page==3 || (page>=12 && page<=14)) {
         bool cross=page==3;
@@ -243,8 +334,8 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         for(int j=0;j<(cross?3:4);++j) {
             int b=cross?o.xmod+4*j:o.matrix+(first+j)*3;
             int y=cross?61+51*j:55+38*j;
-            float depth=p(b+2);
-            auto ink=p(b)>0?accent:muted;
+            float depth=Orbit::clip(p(b+2),-1,1);
+            auto ink=ip(b)>0?accent:muted;
             label(g,S(first+j+1),18,y-11,30,22,muted);
             label(g,opt(b),55,y-11,90,22,ink,14);
             line(g,148,float(y),198,float(y),ink);
@@ -255,9 +346,8 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             line(g,513,y-8.f,513,y+8.f,muted);
             line(g,513,float(y),513+132*depth,float(y),ink,4);
             dot(g,513+132*depth,float(y),3,ink);
-            label(g,pct(depth),649,y-11,73,22,ink,13,right);
+            label(g,txt(b+2),649,y-11,73,22,ink,13,right);
         }
     }
 }
 }
-

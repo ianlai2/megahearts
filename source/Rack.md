@@ -1,61 +1,78 @@
 # PW Divide and PW Relay
 
-Both processors start with empty slots. For an immediate check in Divide, select **Band 3**, set **A Effect** to **Low pass**, then sweep **A Amount**. In Relay try **Lane 1** with **A Effect** set to **Chorus**. Use the slot Mix to bring the effect in gradually.
+Divide is a multiband rack: it splits the signal into up to five frequency bands, runs a lane of effects on each band, and then mixes the bands back together. Relay is a lane rack: it runs up to seven lanes of effects one after another, or side by side in parallel groups. Both use the same lane controls, modulators and slot effects.
 
-## Routing
+Both start neutral. At their default settings, with no effects loaded, Relay passes audio through unchanged, and Divide only adds the crossover's phase rotation (see Crossover below). To hear an effect right away, open Divide, choose **Band 3**, set **A Effect** to **Low pass**, and sweep **A Amount**. In Relay, try **Lane 1** with **A Effect** set to **Chorus**.
 
-**Divide** runs Pre FX, up to five independent frequency bands, and Post FX. The default uses bands 2, 3 and 4 with crossover points at 250 Hz and 3 kHz. Enable bands 1 and 5 from the mixer pages for the extra 169 Hz and 4.04 kHz splits. Each active band uses the split with the same number for its upper edge, except the highest active band, which reaches Nyquist. Crossed frequencies are constrained internally to remain in ascending order. A disabled band drops its upper split. Muting keeps the split and discards the band. Solo isolates selected bands. The Post control blends between routing each band directly to the output and sending it through Post FX.
+## Host parameters
 
-The fourth-order Linkwitz–Riley filters preserve the summed magnitude while rotating phase. Earlier bands and the global dry leg receive matching all-pass filters to avoid cancellation when mixed. Use host bypass to audition the original phase.
+The parameters your host can automate are the same as those of the installed reference racks: Divide matches Multipass (180 parameters) and Relay matches Snap Heap (175). This covers names, order, default values, value curves and the text shown for each value. The measured evidence is in `Rack-QA.md`.
 
-**Relay** runs seven lanes in series. On Routing, switch any adjacent pair to Parallel to feed both the same signal. Consecutive parallel links form a larger group. Average maintains unity for identical paths. Add sums them at full gain, so reduce the output first. Off removes a branch. Mute passes its dry input. Solo excludes other lanes.
+* **Lane N > Gain, Pan, Mix, Post, Mute, Solo** for seven lanes. In Divide, lanes 1–5 are the five bands, lane 6 is **Pre FX** and lane 7 is **Post FX**.
+* **Split 1–4 Frequency** (Divide only), from 60 Hz to 12 kHz.
+* **Macro 1–8**, two LFOs, two envelopes, 64 automation slots, the wheel and pitch-tracking parameters, **Main Gain**, **Main Mix**, **Bypass** and, in Divide, **Output Mode**.
 
-Each lane chains three independently mixed slots. Its mixer can reverse their order, set gain, adjust stereo balance, and mix the complete chain with its input. The gain fader runs from silence at the bottom to +10 dB. Panning hard to one side boosts that channel by 3.01 dB. Changing effect types clears that slot's history. Discrete changes to routing, type or mode can click. Soft limit applies a smooth saturation curve at the output.
+Everything else is part of the plugin's own design, so it is internal state: it is saved with your project and you can edit it in the editor, but the host does not see it as automation. This includes the slot effects, the lane order, the Relay routing links, the Divide band switches, the modulation matrix, the input trim and the output ceiling. To automate any of these, route a macro or an automation slot to it in the matrix.
 
-## Movement
+## Crossover (Divide)
 
-On **Matrix 1** set Source to LFO 1, select the lane, choose A Amount and turn Depth to 25%. Use Motion to select the waveform, rate and clock division. Free runs in Hz. The note divisions use the host tempo with four quarter notes per bar. T selects triplet timing and D selects dotted timing. Reset restarts the oscillator on the corresponding detector threshold crossing.
+Divide splits the signal with fourth-order Linkwitz–Riley filters. When the bands are added back together, the result has a flat level but a rotated phase. The dry signal gets the same phase rotation, so Main Mix never causes cancellation.
 
-The four Matrix pages support 12 independent assignments. Sources include eight unipolar macros, two bipolar LFOs, two threshold-triggered ADSR envelopes, and two continuous input followers. Each detector takes the higher absolute stereo input level. Follow trims the detector's continuous output. Envelope and follower share attack and release. Multiple assignments add before limiting to the control range. Full positive depth moves slot controls by 100 percentage points, pan by one side and gain by 24 dB. Controls update at least every 16 samples.
+By default, bands 2, 3 and 4 are active, split at 250 Hz and 3 kHz. The **Enabled** switches for bands 1 and 5 add the 169 Hz and 4.04 kHz splits. When a band is switched off, the split at its upper edge is dropped as well, so its frequencies go to the next band up.
 
-## Slot controls
+Neighbouring splits can never cross. They always stay at least 1.4 % of the full 60 Hz–12 kHz range apart. If you drag a split into its neighbour, the split you are moving stops and the neighbour stays where it is. For example, with split 3 at 3 kHz, split 2 stops at 2.79 kHz.
+
+## Lanes
+
+Each lane has three effect slots in series, or in reverse order if you choose **C B A**. **Mix** blends the slot effects with the lane's input. Gain and Pan come after the effects and always act on the whole lane signal.
+
+* **Gain** runs from silence to +10 dB, with 0 dB at about 73 % of the travel.
+* **Pan** uses an equal-power law. The centre is exactly unity, and each hard side is 3.01 dB louder than the centre.
+* **Mute** in Divide removes the band. Muting Pre FX silences the whole output. Muting Post FX silences only what the bands send to it. In Relay, a muted lane passes its input through.
+* **Solo** in Divide plays only the soloed bands. Soloing Pre FX lets you hear its output before the split. In Relay, lanes that are not soloed pass their input through.
+* **Post** in Divide sets how much of a band goes through Post FX; the rest goes straight to the output. In Relay it has no effect on the sound, as in the reference.
+
+Main Gain and Main Mix act on the finished result. Main Gain changes only the processed signal, not the dry part of Main Mix.
+
+## Routing (Relay)
+
+Lanes run in series. The **1 into 2** … **6 into 7** switches link neighbouring lanes in parallel, and a run of linked lanes forms one parallel group. Every lane in a group gets the same input, and the group's outputs are added at full gain, as in the reference, so lower the lane gains when you build a group. **Parallel sum: Average** divides by the number of active lanes instead.
+
+Excluded lanes (muted, or not soloed while another lane is soloed) drop out of their group. If every lane in a group is excluded, the group passes its input through. One exception copies the reference's own behaviour. If the first lane of a parallel group is excluded while another lane in that group still plays, then any later parallel group whose lanes are all excluded becomes silent. `Rack-QA.md` lists the measured cases.
+
+## Modulation
+
+The **Matrix** pages hold twelve assignments. Each one takes a source, a lane, a target and a depth, and several assignments to the same target add together. The sources are the macros, the two LFOs, the two envelopes, the two input followers and the 64 automation slots.
+
+* **LFO**: free-running from 0.1 to 50 Hz, or synced to the host tempo as a fraction of a note. Shapes are sine, triangle, square, saw, smooth noise and stepped noise. **Retrigger** restarts the cycle when the input rises above **Threshold**.
+* **ENV**: follows the input in **Peak** or **RMS** mode. The envelope source runs an attack/decay/sustain/release cycle each time the input rises above **Threshold**. **Depth** goes up to 300 %.
+
+## Slot effects
 
 | Effect | Amount | Color |
 | --- | --- | --- |
 | Saturate | Drive | Asymmetry |
 | Fold | Drive | Folding intensity |
-| Crush | Bit reduction | Sample hold duration |
-| Low pass, High pass, Band pass, Notch | Cutoff or center | Resonance |
-| Bell, Tilt | Center | Cut or boost, neutral at 50% |
+| Crush | Bit reduction | Sample hold time |
+| Low pass, High pass, Band pass, Notch | Cutoff or centre | Resonance |
+| Bell, Tilt | Centre | Cut or boost, neutral at 50 % |
 | Compress | Lower threshold | Ratio and release |
 | Gate | Raise threshold | Release |
 | Transient | Soften or accent attacks | Detector release |
-| Stereo | Width, neutral at 50% | Balance |
+| Stereo | Width, neutral at 50 % | Balance |
 | Auto pan, Tremolo | Speed | Depth |
 | Chorus, Flanger, Phaser | Speed | Sweep range |
 | Delay, Ping pong | Delay time, 12–1212 ms | Feedback |
-| Haas | Delay time | Delayed side and strength, centered at 50% |
-| Comb | Tuning | Signed feedback |
+| Haas | Delay time | Which side is delayed and how strongly, centred at 50 % |
+| Comb | Tuning | Feedback, positive or negative |
 | Limiter | Lower ceiling | Release |
-| Disperse | All-pass center | Resonance |
+| Disperse | All-pass centre | Resonance |
 | Ring mod | Carrier frequency | Modulation depth |
-| Tape stop | Braking time | Above 50% brakes, below 50% resumes |
+| Tape stop | Braking time | Above 50 % brakes, below 50 % resumes |
 
-## Evidence and limits
+## Limits
 
-The [Multipass manual](https://kilohearts.com/docs/multipass) describes filtered bands, pre/post processing and lane sends. The [Snap Heap manual](https://kilohearts.com/docs/snap_heap) describes seven lanes and adjacent parallel groups. Both describe eight macros. The local Multipass VST3 exposed four split frequencies spanning 60 Hz to 12 kHz, seven sets of lane controls, eight macros, and two LFO and envelope parameter sets. Snap Heap exposed four sets of named lane automation controls in Pedalboard. Relay includes all seven documented lanes.
-
-Pedalboard drove both the installed Multipass and the PW Divide release VST3 with 512-sample blocks. A 48,000-frame stereo buffer at 48 kHz contained a unit impulse at frame 1,024 on each channel. The table reports peak absolute sample differences for the empty three-way configuration.
-
-| State | Maximum difference |
-| --- | ---: |
-| Initial sum | 5.96 × 10⁻⁸ |
-| Band 2 solo | 1.73 × 10⁻⁷ |
-| Band 3 solo | 1.31 × 10⁻⁷ |
-| Band 4 solo | 5.96 × 10⁻⁸ |
-
-At 48 kHz the PW Relay and Snap Heap VST3s produced identical samples for an empty chain at the default settings and at both lane gain endpoints. The largest absolute difference across nine pan settings on each of four lanes was 2.39 × 10⁻⁷ or less. The stereo test impulse was 0.8 left and 0.3 right at frame 8,192. In a separate Relay routing check, hard-right and hard-left lanes in series nulled the signal. Switching the same lanes to averaged parallel returned 0.565685 and 0.212132.
-
-Both native engines preserved impulse energy to within 0.000001 at 44.1, 48 and 96 kHz with their default settings. Each returned finite output in individual tests of all 26 slot algorithms and under 500 randomized parameter combinations at 48 kHz. These tests cover selected behavior. They do not establish equivalence across settings, effects or hosts.
-
-The slot algorithms, parameter mappings, matrix and interface are independent designs. Both processors use stereo I/O and internal modules only. They lack proprietary Snapin support, arbitrary chain length, nested hosts, external sidechains, auxiliary output buses and Kilohearts preset compatibility.
+* The slot effects are our own algorithms. They are not the reference's Snapins and do not sound the same.
+* There is no auxiliary output bus. **Main + Aux** plays the main signal only, and **Aux Only** silences the main output.
+* The MIDI wheel, pitch-tracking and unused MIDI parameters exist for host compatibility, but nothing in the plugin responds to them.
+* There is no support for preset files or external sidechains.

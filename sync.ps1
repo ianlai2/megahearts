@@ -22,13 +22,14 @@ $repo = $PSScriptRoot
 # Test and measurement scripts that are safe to publish. Everything else in work\ stays private.
 $tools = @(
     'check_phases.py', 'eqtest.py', 'probe.py', 'rack_table_qa.py', 'tablecompare.py',
-    'rack_test.cpp', 'rack_test.cmd', 'tabprobe.cpp'
+    'rack_test.cpp', 'rack_test.cmd', 'tabprobe.cpp',
+    'visrender\CMakeLists.txt', 'visrender\main.cpp', 'visrender\statetest.cpp', 'visrender\build.cmd'
 )
 
 function Copy-Mirror([string]$from, [string]$to, [string[]]$files) {
     if (-not (Test-Path $from)) { Write-Host "skip (missing): $from"; return }
     $rc = @($from, $to) + $files + @('/MIR', '/NFL', '/NDL', '/NJH', '/NJS', '/NP',
-        '/XF', '*.npy', '*.bin', '*.wav', '*.log', '*.exe', '*.obj', '*.lib', '*.pdb', '*.vst3',
+        '/XF', '*.npy', '*.bin', '*.wav', '*.log', '*.exe', '*.obj', '*.lib', '*.pdb', '*.vst3', 'Ableton-QA.md',
         '/XD', '__pycache__', 'b', 'build')
     & robocopy @rc | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE): $from" }
@@ -58,6 +59,7 @@ if (-not $CheckOnly) {
         $text = [IO.File]::ReadAllText($src)
         # Machine-specific JUCE checkout -> environment variable.
         $text = [regex]::Replace($text, '[A-Za-z]:[\\/]Users[\\/][^"\r\n]*?(?=[\\/]modules|")', '%JUCE_DIR%')
+        New-Item -ItemType Directory -Force (Split-Path (Join-Path $toolDir $name)) | Out-Null
         [IO.File]::WriteAllText((Join-Path $toolDir $name), $text, (New-Object Text.UTF8Encoding $false))
     }
 }

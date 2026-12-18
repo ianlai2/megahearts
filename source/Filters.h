@@ -29,29 +29,93 @@ struct Section {
         double y=f.a*in+s1;s1=f.b*in-f.d*y+s2;s2=f.c*in-f.e*y;return y;
     }
 };
+// Tail sleep, as measured on the reference devices: audio runs in 64-sample sub-blocks from the
+// start of each host block. After two consecutive sub-blocks whose input and output both stay
+// below 2^-20 (about -120.4 dBFS), the device outputs exact zeros and clears its state until the
+// input is non-zero again.
+struct TailSleep {
+    static constexpr int block=64;
+    static constexpr float floor=9.5367431640625e-7f;   // 2^-20
+    int quiet=0; bool asleep=false;
+    void reset(){quiet=0;asleep=false;}
+    static float peak(const Buffer& b,int start,int n){
+        float m=0;for(int c=0;c<b.getNumChannels();c++)for(int i=0;i<n;i++)m=std::max(m,std::abs(b.getSample(c,start+i)));return m;
+    }
+    // Before processing a sub-block: true = stay asleep and leave the (silent) input as zeros.
+    bool skip(Buffer& b,int start,int n){
+        if(!asleep)return false;
+        if(peak(b,start,n)!=0){asleep=false;quiet=0;return false;}
+        for(int c=0;c<b.getNumChannels();c++)b.clear(c,start,n);
+        return true;
+    }
+    // After processing: inPeak is the sub-block's input peak. Returns true when the device falls asleep.
+    bool after(float inPeak,const Buffer& b,int start,int n){
+        if(inPeak<floor&&peak(b,start,n)<floor){if(++quiet>=2){asleep=true;return true;}}
+        else quiet=0;
+        return false;
+    }
+};
+// Frequency text with three significant digits: "79.6 Hz", "632 Hz", "2.52 kHz", "10.0 kHz".
+inline juce::String hz3(double v){
+    v=std::floor(v*10.+.5)/10.;   // the reference rounds to 0.1 Hz first (half-up), then to the shown digits
+    if(v<99.95)return pwtext::fixed(v,1)+pwtext::nb()+"Hz";
+    if(v<999.5)return pwtext::fixed(std::nearbyint(v),0)+pwtext::nb()+"Hz";
+    if(v<9995)return pwtext::fixed(v/1000.,2)+pwtext::nb()+"kHz";
+    return pwtext::fixed(v/1000.,1)+pwtext::nb()+"kHz";
+}
 struct Drift : Engine {
+    // Host surface identical to the reference (Amount, Frequency, Pinch, Please Ignore :(, then Bypass, MIDI).
     Drift(){
-        add("Phase","Amount",0,32,16,1);
-        add("Phase","Frequency",20,20000,130.0f,.001f,"Hz",632.46f);
-        add("Phase","Pinch",.5f,16,.5f,.001f,"",1.46875f);
+        int k=add("Phase","Amount",0,32,16,1);
+        at(k).hostName="Amount";at(k).id="amount";
+        at(k).toText=[](float v,int){return S(int(std::lround(v)));};at(k).fromText=pwtext::parse;
+        k=add("Phase","Frequency",20,20000,130,0);
+        at(k).hostName="Frequency";at(k).id="frequency";
+        // Single-precision log mapping, as measured on the reference: f = expf(t*(lnf 20000 - lnf 20) + lnf 20).
+        at(k).toNorm=[](float hz){const float a=std::log(20.f),b=std::log(20000.f);return (std::log(std::clamp(hz,20.f,20000.f))-a)/(b-a);};
+        at(k).fromNorm=[](float t){const float a=std::log(20.f),b=std::log(20000.f);return std::exp(t*(b-a)+a);};
+        at(k).toText=[](float v,int){return hz3(v);};at(k).fromText=pwtext::parse;
+        at(k).normText=[](double t,int){return hz3(20.*std::pow(1000.,t));};
+        k=add("Phase","Pinch",.5f,16,.5f,0);
+        at(k).hostName="Pinch";at(k).id="pinch";
+        at(k).toNorm=[](float q){return float(std::pow(std::clamp((double(q)-.5)/15.5,0.,1.),.25));};
+        at(k).fromNorm=[](float t){return float(15.5*std::pow(double(t),4.))+.5f;};   // rounding order as measured
+        at(k).toText=[](float v,int){return pwtext::fixed(v,2);};at(k).fromText=pwtext::parse;
+        k=choice("Phase","Please Ignore :(",{"Lol","Wut"},1);
+        at(k).boolean=true;at(k).hostName="Please Ignore :(";at(k).id="please_ignore";
     }
     Section ap[2][32]{};
-    double sr=48000,fr=130,q=.5;
+    Coeff f{};
+    double sr=48000,fr=130,q=.5,lastFr=-1,lastQ=-1;
     int last=0;
-    void prepare(double rate,int) override {sr=rate; fr=p(1);q=p(2);last=0;for(auto& row:ap)for(auto& x:row)x={};}
+    // The reference's effective cutoff equals expf(logf(f)) evaluated in single precision
+    // (measured black-box: 130 Hz -> +2.35e-7, 4 kHz -> -3.66e-7, 20 kHz -> -3.91e-7 relative).
+    static double cutoff(double hz){return double(std::exp(std::log(float(hz))));}
+    void prepare(double rate,int) override {sr=rate; fr=p(1);q=p(2);last=0;lastFr=lastQ=-1;sleep.reset();for(auto& row:ap)for(auto& x:row)x={};}
+    TailSleep sleep;
     void process(Buffer& buf,juce::MidiBuffer&,double)override{
         int count=int(p(0));
         for(auto& row:ap)for(int k=last;k<count;k++)row[k]={};
         last=count;
-        for(int i=0;i<buf.getNumSamples();i++){
-            double m=1.-exp(-250./sr);
-            fr+=(p(1)-fr)*m; q+=(p(2)-q)*m;
-            auto f=Coeff::make(7,fr,q,0,sr);
-            for(int c=0;c<2;c++){
-                double v=buf.getSample(c,i);
-                for(int j=0;j<count;j++)v=ap[c][j].tick(v,f);
-                buf.setSample(c,i,float(v));
+        const double m=1.-exp(-250./sr);
+        const int total=buf.getNumSamples();
+        for(int start=0;start<total;start+=TailSleep::block){
+            const int n=std::min(TailSleep::block,total-start);
+            if(sleep.skip(buf,start,n)){
+                for(int i=0;i<n;i++){fr+=(p(1)-fr)*m;q+=(p(2)-q)*m;}
+                continue;
             }
+            const float inPeak=TailSleep::peak(buf,start,n);
+            for(int i=start;i<start+n;i++){
+                fr+=(p(1)-fr)*m; q+=(p(2)-q)*m;
+                if(fr!=lastFr||q!=lastQ){f=Coeff::make(7,cutoff(fr),q,0,sr);lastFr=fr;lastQ=q;}
+                for(int c=0;c<2;c++){
+                    double v=buf.getSample(c,i);
+                    for(int j=0;j<count;j++)v=ap[c][j].tick(v,f);
+                    buf.setSample(c,i,float(v));
+                }
+            }
+            if(sleep.after(inPeak,buf,start,n))for(auto& row:ap)for(auto& x:row)x={};
         }
     }
 };

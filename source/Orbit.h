@@ -1,5 +1,6 @@
 #pragma once
 #include "Engine.h"
+#include "HostText.h"
 #include <array>
 #include <cmath>
 #include <algorithm>
@@ -12,6 +13,10 @@ struct Orbit final : Engine
     static constexpr int poly = 64, stacks = 7, routes = 12, slots = 64;
     static constexpr float tau = 6.283185307179586f;
     int osc[3], xmod, env, lfo, voice, sample, lane[3], macro, matrix, wheels, switches, automation;
+    // Host surface (Phase Plant order) and the remaining named controls.
+    int bypassId, laneGain[3], laneMix[3], pitchWheel, modWheel, masterPitch, polyphony, monoMode,
+        glideOn, glideMode, glideTime, masterGain, mute[3], solo[3], bendRange, velocitySens;
+    bool noRamp[256]{};
     bool soloActive=false;
     float val[256]{}, goal[256]{}, ramp[256]{};
     int remaining[256]{};
@@ -20,12 +25,54 @@ struct Orbit final : Engine
     static float clip(float a, float l=0.f, float h=1.f) { return std::clamp(a,l,h); }
     static float frac(float a) { return a-std::floor(a); }
     static float hz(float n) { return 440.f*std::exp2((n-69.f)/12.f); }
+    // Glide time from the normalised host value, in float as the reference
+    // computes it (matches its text at all 2001 measured points).
+    static float glideTimeMs(float norm) { return 50.f*(std::exp(norm*std::log(101.f))-1.f); }
 
     Orbit()
     {
+        using namespace hosttext;
+        // The reference never prints a negative zero: "+0.00 dB" at the default.
+        auto gainDb=[](double v) { auto t=gainText(v); return t.startsWith(minus()+"0.00")?S("+")+t.substring(1):t; };
+        // 1. Host parameters, identical to the reference list (93 here, plus the
+        //    suite's trailing MIDI parameter; Bypass is first, as in the reference).
+        bypassId=flag(*this,"Voice","Bypass","Bypass","Off","On");
+        at(bypassId).bypass=true;
+        at(bypassId).toText=[](float v,int){ return S(v>=.5f?"On":"Off"); };
+        for (int i=0;i<3;++i) {
+            const S g="Lane "+S(i+1), h="Lane "+S(i+1)+" > ";
+            laneGain[i]=raw(*this,g,"Gain",h+"Gain",gainUnity,gainDb);
+            laneMix[i]=raw(*this,g,"Mix",h+"Mix",1.f,percentText);
+        }
+        for (int i=0;i<8;++i) {
+            auto k=raw(*this,"Macros","Macro "+S(i+1),"Macro "+S(i+1),0.f,macroText);
+            if (!i) macro=k;
+        }
+        pitchWheel=raw(*this,"Voice","Pitch wheel","Pitch Wheel",.5f,bipolarText);
+        modWheel=raw(*this,"Voice","Mod wheel","Mod Wheel",0.f,percentText);
+        wheels=pitchWheel;
+        masterPitch=raw(*this,"Voice","Master pitch","Master Pitch",.5f,pitchText);
+        polyphony=integer(*this,"Voice","Polyphony","Polyphony Voices",1,poly,8);
+        voice=polyphony;
+        monoMode=pick(*this,"Voice","Mono","Monophonic Mode",{"Legato","Retrig"},1);
+        glideOn=flag(*this,"Voice","Glide","Glide Enabled","Off","On");
+        glideMode=pick(*this,"Voice","Glide mode","Glide Mode",{"Always","Legato"},0);
+        glideTime=raw(*this,"Voice","Glide time","Glide Time",0.23804629f,[](double v){ return msText(double(glideTimeMs(float(v)))); });
+        masterGain=raw(*this,"Voice","Master gain","Master Gain",gainUnity,gainDb);
+        for (int i=0;i<3;++i) {
+            mute[i]=flag(*this,"Mixer","Mute "+S(i+1),"Lane "+S(i+1)+" > Mute","false","true");
+            solo[i]=flag(*this,"Mixer","Solo "+S(i+1),"Lane "+S(i+1)+" > Solo","false","true");
+        }
+        switches=mute[0];
+        automation=addSlots(*this,1,slots);
+        const int hostEnd=int(controls.size());
+
+        // 2. Instrument controls that the reference keeps in its preset state:
+        //    hidden from the host, saved in our state, editable in the editor.
         for (int i=0; i<3; ++i) {
             Str g = Str("Generator ")+Str(i+1);
-            osc[i]=choice(g,"Source",{"Off","Sine","Triangle","Saw","Pulse","Morph","Wavetable","Noise","Steps","Sample","Granular"},i==0?3:0);
+            // Silent by default, like the reference's empty patch.
+            osc[i]=choice(g,"Source",{"Off","Sine","Triangle","Saw","Pulse","Morph","Wavetable","Noise","Steps","Sample","Granular"},0);
             add(g,"Level",0,2,1);
             add(g,"Shape",0,1,.5f);
             choice(g,"Output",{"Lane 1","Lane 2","Lane 3","Master","Mod only"},i);
@@ -54,14 +101,8 @@ struct Orbit final : Engine
             add("Envelopes",t+"sustain",0,1,i?0.f:.8f);
             add("Envelopes",t+"release",1,12000,160,.1f,"ms",300);
         }
-        voice=add("Voice","Polyphony",1,poly,8,1);
-        choice("Voice","Mono",{"Retrigger","Legato"});
-        add("Voice","Glide time",0,5000,100,.1f,"ms",452);
-        choice("Voice","Glide mode",{"Always","Legato"});
-        add("Voice","Master pitch",-60,60,0,.01f,"st");
-        add("Voice","Bend range",0,48,2,1,"st");
-        add("Voice","Velocity",0,1,1);
-        add("Voice","Master gain",-96,10,0,.1f,"dB",-9.1f);
+        bendRange=add("Voice","Bend range",0,48,2,1,"st");
+        velocitySens=add("Voice","Velocity",0,1,1);
         sample=add("Sample","Root",0,127,60,1);
         add("Sample","Start",0,.999f,0);
         add("Sample","Length",.001f,1,1);
@@ -83,8 +124,6 @@ struct Orbit final : Engine
             add(g,"Drive",0,36,6,.01f,"dB");
             add(g,"Bias",-1,1,0);
             choice(g,"Order",{"Drive first","Filter first"});
-            add(g,"Mix",0,100,100,.1f,"%");
-            add(g,"Gain",-96,10,0,.1f,"dB",-9.1f);
             if (i==0) choice(g,"Send",{"Master","Lane 2","Lane 3","Mute"});
             if (i==1) choice(g,"Send",{"Master","Lane 3","Mute"});
             if (i==2) choice(g,"Send",{"Master","Mute"});
@@ -96,10 +135,6 @@ struct Orbit final : Engine
             add("LFOs",t+"Speed",.01f,100,1,.01f,"Hz",2);
             choice("LFOs",t+"Sync",{"Free","8 beats","4 beats","2 beats","1 beat","1/2 beat","1/4 beat","1/8 beat"});
             add("LFOs",t+"Phase",0,1,0);
-        }
-        for (int i=0;i<8;++i) {
-            auto idx=add("Macros","Macro "+Str(i+1),0,100,0,.1f,"%");
-            if (!i) macro=idx;
         }
         juce::StringArray sources={"Off","Amp env","Mod env","LFO 1","LFO 2","Velocity","Key","Wheel","Pressure","Random",
              "Macro 1","Macro 2","Macro 3","Macro 4","Macro 5","Macro 6","Macro 7","Macro 8"};
@@ -113,18 +148,11 @@ struct Orbit final : Engine
                "1 Cutoff","1 Q","1 Drive","2 Cutoff","2 Q","2 Drive","3 Cutoff","3 Q","3 Drive"});
             add(g,t+"Depth",-1,1,0);
         }
-        wheels=add("Voice","Pitch wheel",-100,100,0,.1f,"%");
-        add("Voice","Mod wheel",0,100,0,.1f,"%");
-        choice("Voice","Glide",{"Off","On"});
-        for (int i=0;i<3;++i) {
-            auto idx=choice("Mixer","Mute "+Str(i+1),{"Off","On"});
-            if(!i) switches=idx;
-            choice("Mixer","Solo "+Str(i+1),{"Off","On"});
-        }
-        for(int i=0;i<slots;++i) {
-            auto idx=add("Automation "+Str(1+i/8),"Slot "+Str(i+1),0,100,0,.1f,"%");
-            if(!i) automation=idx;
-        }
+        for (int k=hostEnd;k<int(controls.size());++k) hosttext::hidden(*this,k);
+        // Values that jump at block boundaries instead of ramping.
+        for (int k : {bypassId,pitchWheel,modWheel,masterPitch,polyphony,monoMode,glideOn,glideMode,glideTime,bendRange,velocitySens})
+            noRamp[k]=true;
+        for (int k=lfo;k<lfo+8;++k) noRamp[k]=true;
         jassert(controls.size() <= std::size(val));
     }
 
@@ -233,8 +261,10 @@ struct Orbit final : Engine
         seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
         return float(seed>>8)*(1.f/8388608.f)-1.f;
     }
+    bool legato() const { return hosttext::index(val[monoMode],2)==0; }
+    bool glideAlways() const { return hosttext::index(val[glideMode],2)==0; }
     void trigger(int chan,int note,float vel) {
-        int limit=int(val[voice]);
+        int limit=int(val[polyphony]);
         auto pick=voices;
         bool overlapping=false;
         for (int i=0;i<limit;++i) {
@@ -243,9 +273,9 @@ struct Orbit final : Engine
             overlapping |= v.down;
             if (pick->note>=0 && (v.down!=pick->down ? !v.down : v.id<pick->id)) pick=&v;
         }
-        if (!(limit==1 && overlapping && val[voice+1]>0)) {
+        if (!(limit==1 && overlapping && legato())) {
             *pick=Voice{};
-            pick->pitch=lastNote>=0 && (overlapping || val[voice+3]==0) ? lastNote : float(note);
+            pick->pitch=lastNote>=0 && (overlapping || glideAlways()) ? lastNote : float(note);
             pick->random=rnd();
             pick->hold[0]=rnd(); pick->hold[1]=rnd();
             for (int i=0;i<3;++i) {
@@ -271,7 +301,7 @@ struct Orbit final : Engine
         } else if (m.isNoteOff()) {
             int n=m.getNoteNumber();
             channel.order[n]=0;
-            if (val[voice]==1 && voices[0].note==n && voices[0].chan==c) {
+            if (val[polyphony]==1 && voices[0].note==n && voices[0].chan==c) {
                 int prev=int(std::max_element(channel.order,channel.order+128)-channel.order);
                 if (channel.order[prev]) {trigger(c,prev,channel.vel[prev]); return;}
             }
@@ -430,14 +460,14 @@ struct Orbit final : Engine
             k=1/clip(a[2]+mod[1]*10,.5f,15);
         }
         if(sat) boost=juce::Decibels::decibelsToGain(clip(a[5]+mod[2]*36,0,48));
-        auto gain=juce::Decibels::decibelsToGain(a[9],-96.f);
+        const float gain=hosttext::gainAmp(val[laneGain[i]]), mix=val[laneMix[i]];
         auto channel=[&](float dry,int ch) {
             float wet=dry;
             if (a[7]==0) wet=drive(wet,sat,boost,a[6]);
             if (filter) wet=v.filter[i][ch][0].run(wet,g,k,filter);
             if (filter>5) wet=v.filter[i][ch][1].run(wet,g,k,filter);
             if (a[7]!=0) wet=drive(wet,sat,boost,a[6]);
-            return gain*(dry+a[8]*.01f*(wet-dry));
+            return gain*(dry+mix*(wet-dry));
         };
         return { channel(in.l,0),channel(in.r,1) };
     }
@@ -460,31 +490,31 @@ struct Orbit final : Engine
         float amp=v.amp.tick(val+env,1000/sr,held);
         if (v.amp.stage==0) { v.note=-1; return {}; }
         const float sources[]={0,amp,v.mod.tick(val+env+4,1000/sr,held),lfoTick(v,0),
-            lfoTick(v,1),v.velocity,(v.note-60)/60.f,clip(chan.wheel+val[wheels+1]*.01f),chan.pressure,v.random};
+            lfoTick(v,1),v.velocity,(v.note-60)/60.f,clip(chan.wheel+val[modWheel]),chan.pressure,v.random};
         float mods[27]{};
         for (int i=0;i<routes;++i) {
             auto route=val+matrix+3*i;
             int src=int(route[0]);
             if (src>0) {
-                float input=src<10?sources[src]:.01f*val[src<18?macro+src-10:automation+src-18];
+                float input=src<10?sources[src]:val[src<18?macro+src-10:automation+src-18];
                 mods[int(route[1])]+=route[2]*input;
             }
         }
         v.pitch+=glide*(v.note-v.pitch);
-        float bend=clip(chan.bend+.01f*val[wheels],-1,1);
-        float base=hz(v.pitch+val[voice+4]+bend*val[voice+5]+24*clip(mods[0],-2,2));
+        float bend=clip(chan.bend+2*(val[pitchWheel]-.5f),-1,1);
+        float base=hz(v.pitch+120*(val[masterPitch]-.5f)+bend*val[bendRange]+24*clip(mods[0],-2,2));
         Pair buses[4]{}, gen[3]{};
         for(int i=0;i<3;++i) {
             gen[i]=renderGenerator(v,i,base,mods+3+5*i,held);
             int send=int(val[osc[i]+3]);
-            if (send!=4 && (!soloActive || (send<3 && val[switches+2*send+1]>0))) buses[send].add(gen[i]);
+            if (send!=4 && (!soloActive || (send<3 && val[solo[send]]>.5f))) buses[send].add(gen[i]);
         }
         for (int i=0;i<3;++i) {
             v.gen[i].previous=.5f*(gen[i].l+gen[i].r);
-            int send=int(val[lane[i]+10]);
-            if (send+i<3 && val[switches+2*i]==0) buses[send?send+i:3].add(laneFX(v,i,buses[i],mods+18+3*i));
+            int send=int(val[lane[i]+8]);
+            if (send+i<3 && val[mute[i]]<.5f) buses[send?send+i:3].add(laneFX(v,i,buses[i],mods+18+3*i));
         }
-        buses[3].pan(amp*(1-val[voice+6]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2]);
+        buses[3].pan(amp*(1-val[velocitySens]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2]);
         return buses[3];
     }
     void prepare(double rate,int) override {
@@ -502,7 +532,7 @@ struct Orbit final : Engine
             const float input=p(i);
             float target=std::isfinite(input)?clip(input,c.lo,c.hi):c.initial;
             if(c.step==1) target=std::round(target);
-            if(firstBlock || c.step==1 || (i>=voice && i<lane[0]) || (i>=lfo && i<macro)) {
+            if(firstBlock || c.step==1 || noRamp[i]) {
                 val[i]=goal[i]=target; remaining[i]=0;
             } else if(target!=goal[i]) {
                 goal[i]=target;
@@ -517,9 +547,9 @@ struct Orbit final : Engine
             for(auto evt:midi) if (evt.numBytes<=3) event(evt.getMessage());
             return;
         }
-        for(int i=int(val[voice]);i<poly;++i) if(voices[i].note>=0) voices[i]=Voice{};
-        soloActive=val[switches+1]>0 || val[switches+3]>0 || val[switches+5]>0;
-        glide=val[wheels+2]>0 && val[voice+2]>0 ? 1-std::exp(-4605.17f/(val[voice+2]*sr)):1.f;
+        for(int i=int(val[polyphony]);i<poly;++i) if(voices[i].note>=0) voices[i]=Voice{};
+        soloActive=val[solo[0]]>.5f || val[solo[1]]>.5f || val[solo[2]]>.5f;
+        { const float ms=glideTimeMs(val[glideTime]); glide=val[glideOn]>.5f && ms>0 ? 1-std::exp(-4605.17f/(ms*sr)):1.f; }
         rootHz=hz(val[sample]);
         for(int i=0;i<2;++i) {
             auto a=val+lfo+4*i;
@@ -535,7 +565,7 @@ struct Orbit final : Engine
             if (a[0]==7 || a[0]==8 || a[0]==10) { spread[i][0]=0; detune[i][0]=1; }
         }
         // Leave 12 dB of internal headroom for polyphony at unity master gain.
-        float gain=.25118864f*juce::Decibels::decibelsToGain(val[voice+7],-96.f);
+        float gain=.25118864f*hosttext::gainAmp(val[masterGain]);
         auto l=stereo.getWritePointer(0), r=stereo.getWritePointer(1);
         auto iter=midi.begin();
         for(int frame=0;frame<stereo.getNumSamples();++frame) {
@@ -549,7 +579,7 @@ struct Orbit final : Engine
                 ++iter;
             }
             Pair out;
-            for(int i=0;i<int(val[voice]);++i) if(voices[i].note>=0) out.add(renderVoice(voices[i]));
+            for(int i=0;i<int(val[polyphony]);++i) if(voices[i].note>=0) out.add(renderVoice(voices[i]));
             l[frame]=std::tanh(out.l*gain);
             r[frame]=std::tanh(out.r*gain);
         }

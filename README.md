@@ -55,6 +55,8 @@ Each plugin is written to `build/<Name>_artefacts/Release/VST3/PW <Name>.vst3`. 
 
 The measurement scripts in `tools/` use [Pedalboard](https://github.com/spotify/pedalboard) to load VST3 plugins in Python. Some of them compare these plugins against third-party plugins installed on the developer's machine. Those plugins are not part of this repository, and you need your own licensed copies to run those comparisons. The scripts expect the development layout (`outputs/Source` for the source and `work/b` for the build), so adjust the paths before running them here.
 
+`tools/visrender/` builds two console tools: `visrender` draws any plugin's editor offscreen to PNG, and `statetest` checks that plugin state saves and restores correctly. Configure it with `-DPW_SOURCE=<repo>/source` and `-DJUCE_DIR=<JUCE 9.0.4>`.
+
 ## Licence
 
 No licence has been chosen yet. JUCE 9 is available under the AGPLv3 or a commercial JUCE licence; anyone redistributing builds must comply with one of them.

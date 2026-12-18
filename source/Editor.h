@@ -16,6 +16,18 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     int drag=-1,hover=-1,band=-1,which=0;
     float startVal=0;
     S hint;
+    int splitDrag=-1;                    // Divide: split line being dragged (0-3)
+    // Graph tools for Contour (31 fixed bands) and Vertex (up to 32 filters).
+    std::vector<int> sel;                // selected bands
+    std::vector<std::array<float,4>> grab; // start values per selected band: Hz, gain, Q, slope
+    bool sculpt=false,rubbing=false,grabbing=false;
+    float brush=1.5f;                    // sculpt brush width (bands, standard deviation)
+    int deleteStage=0;                   // Contour two-step Delete with one channel edited
+    Point<int> downAt;
+    Rectangle<int> rubber;
+    TextButton* tool=nullptr;
+    std::unique_ptr<TextEditor> entry;   // value typed from the context menu
+    int entryFor=-1;
     static constexpr int N=Processor::fftN;
     dsp::FFT fft{12};
     dsp::WindowingFunction<float> window{N,dsp::WindowingFunction<float>::hann};
@@ -61,10 +73,15 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
                 if(*std::max_element(levels.begin(),levels.end())<-80){hint="Feed audio through the EQ to capture a reference";return;}
                 reference=levels;refOn=true;hint="Reference spectrum held";});
             button("Clear ref",369,72,84,[this]{refOn=false;hint={};});
-            if(dev.id==0)button("Match",458,72,76,[this]{match();});
+            if(dev.id==0){
+                button("Match",458,72,76,[this]{match();});
+                tool=button("Select",539,72,84,[this]{sculpt=!sculpt;tool->setButtonText(sculpt?"Sculpt":"Select");
+                    sel.clear();hint=sculpt?"Sculpt: drag to paint bands, scroll for brush size":"Select: drag bands, drag empty space to select";repaint();});
+            }
         }else if(dev.id!=2){
             scope=button("Spectrum",838,72,96,[this]{spectrum=!spectrum;scope->setButtonText(spectrum?"Device":"Spectrum");});
         }
+        setWantsKeyboardFocus(true);
         startTimerHz(25);
     }
     ~Panel()override{stopTimer();nav.setModel(nullptr);finish();}
@@ -190,11 +207,14 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
                 float x=xAt(dev.id==0?centres[j]:e.p(b+1)*std::exp2(e.p(3)/12.f));
                 float y=yAt(dev.id==0?e.p(4+31*(e.p(0)?which:0)+j):e.p(b+2));
                 float r=dev.id==0?3.5f:6.f;
-                g.setColour(dark);g.fillEllipse(x-r,y-r,2*r,2*r);
+                bool on=selected(j);
+                if(on)r+=1.5f;
+                g.setColour(on?(which&&e.p(0)?Colour(0xffffbd70):accent):dark);g.fillEllipse(x-r,y-r,2*r,2*r);
                 g.setColour((dev.id==8?e.p(b+5)==2:which&&e.p(0))?Colour(0xffffbd70):accent);
                 g.drawEllipse(x-r,y-r,2*r,2*r,1.8f);
                 if(dev.id==8)text(g,S(j+1),{int(x)-13,int(y)-26,26,18},12,fg,Justification::centred);
             }
+            if(rubbing){g.setColour(accent.withAlpha(.1f));g.fillRect(rubber);g.setColour(accent.withAlpha(.7f));g.drawRect(rubber,1);}
         }else if(dev.id==2){
             double rate=dev.rate.load();
             auto co=Coeff::make(7,e.p(1),e.p(2),0,rate);
@@ -265,8 +285,9 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         }
         g.setColour(Colour(0xff282f38));g.fillRect(16,649,984,1);
         S footer="Drag vertically    /    Shift for fine control    /    Double-click to reset";
-        if(dev.id==0)footer="Draw on the graph    /    Shift to sculpt adjacent bands    /    Capture then Match";
-        if(dev.id==8)footer="Drag to add or move a band    /    Scroll for Q    /    Right-click to remove";
+        if(dev.id==0)footer=sculpt?"Drag to paint bands    /    Scroll for brush size    /    Capture then Match"
+            :"Drag a band or a selection    /    Shift for fine    /    Delete resets    /    Capture then Match";
+        if(dev.id==8)footer="Click the 0 dB line to add    /    Shift fine    /    Alt Q    /    Ctrl slope    /    Scroll Q    /    Delete removes";
         if(hint.isNotEmpty())footer=hint;
         if(hover>=0)footer=e.controls[hover].group+"    /    "+e.controls[hover].label+"     "+display(hover);
         text(g,footer,{20,651,705,36},14,muted);
@@ -284,9 +305,16 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     }
     void finish(){
         if(drag>=0)e.controls[drag].parameter->endChangeGesture();
-        drag=-1;band=-1;
+        if(splitDrag>=0)e.controls[static_cast<const Rack&>(e).crossover[splitDrag]].parameter->endChangeGesture();
+        splitDrag=-1;
+        drag=-1;band=-1;grabbing=false;
+        if(rubbing){rubbing=false;hint=sel.empty()?S():S(int(sel.size()))+" selected    /    drag to move, Delete to "+(dev.id==8?"remove":"reset");repaint();}
     }
-    void mouseMove(const MouseEvent& ev)override{hover=find(ev.getPosition());}
+    void mouseMove(const MouseEvent& ev)override{
+        hover=find(ev.getPosition());
+        bool overSplit=canDragSplits()&&plot.contains(ev.getPosition())&&nearestSplit(ev.x)>=0;
+        setMouseCursor(overSplit?MouseCursor::LeftRightResizeCursor:MouseCursor::NormalCursor);
+    }
     void mouseExit(const MouseEvent&)override{hover=-1;}
     int nearest(int x,int y){
         float best=18.f;int found=-1;
@@ -298,49 +326,221 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         }
         return found;
     }
+    // Graph tools -----------------------------------------------------------
+    int gainControl(int j)const{return dev.id==0?4+(e.p(0)?31*which:0)+j:Equalizer::base(j)+2;}
+    bool bandShown(int j)const{return dev.id==0||e.p(Equalizer::base(j))>0;}
+    int bandCount()const{return dev.id==0?31:Equalizer::bands;}
+    Point<float> handle(int j)const{
+        float f=dev.id==0?centres[j]:e.p(Equalizer::base(j)+1)*std::exp2(e.p(3)/12.f);
+        return {xAt(f),yAt(e.p(gainControl(j)))};
+    }
+    int handleAt(Point<int> p)const{
+        int found=-1;float best=dev.id==0?14.f:18.f;
+        for(int j=0;j<bandCount();j++)if(bandShown(j)){
+            float d=handle(j).getDistanceFrom(p.toFloat());
+            if(d<best){best=d;found=j;}
+        }
+        return found;
+    }
+    bool selected(int j)const{return std::find(sel.begin(),sel.end(),j)!=sel.end();}
+    void startGrab(){
+        grab.clear();
+        for(int j:sel){
+            int b=dev.id==0?0:Equalizer::base(j);
+            grab.push_back({dev.id==0?0.f:e.p(b+1),e.p(gainControl(j)),dev.id==0?0.f:e.p(b+3),dev.id==0?0.f:e.p(b+4)});
+        }
+        grabbing=true;
+    }
+    // Shift is fine (1/10). Vertex: Alt drags Q, Ctrl drags slope; a cut or notch
+    // maps vertical movement to Q. Cut filters snap Q to 0.707, and at 6 dB/oct Q is 0.707.
+    void dragGroup(const MouseEvent& ev){
+        float fine=ev.mods.isShiftDown()?.1f:1.f;
+        float ddb=(dbAt(ev.y)-dbAt(downAt.y))*fine;
+        float octaves=float(ev.x-downAt.x)/float(plot.getWidth()-28)*3*std::log2(10.f)*fine;
+        for(size_t i=0;i<sel.size()&&i<grab.size();i++){
+            auto& g0=grab[i];int j=sel[i];
+            if(dev.id==0){set(gainControl(j),g0[1]+ddb);continue;}
+            int b=Equalizer::base(j);int shape=int(e.p(b));bool cut=shape==5||shape==6;
+            float q=g0[2];bool setQ=false;
+            if(ev.mods.isCtrlDown())set(b+4,float(jlimit(0,7,int(std::lround(g0[3]-float(ev.y-downAt.y)*fine/30.f)))));
+            else if(ev.mods.isAltDown()){q=g0[2]*std::exp2(-float(ev.y-downAt.y)*fine/60.f);setQ=true;}
+            else{
+                set(b+1,g0[0]*std::exp2(octaves));
+                if(shape>=4){q=g0[2]*std::exp2(ddb/6.f);setQ=true;}
+                else set(b+2,g0[1]+ddb);
+            }
+            if(cut&&e.p(b+4)<.5f){q=.707f;setQ=true;}
+            else if(cut&&setQ&&std::abs(std::log2(q/.707f))<.1f)q=.707f;
+            if(setQ)set(b+3,q);
+        }
+    }
+    void paintBrush(const MouseEvent& ev){
+        float mid=fracAt(ev.x)*30.f,target=dbAt(ev.y);
+        int from=jmax(0,int(std::ceil(mid-3*brush))),to=jmin(30,int(std::floor(mid+3*brush)));
+        for(int j=from;j<=to;j++){
+            float w=std::exp(-.5f*(j-mid)*(j-mid)/(brush*brush));
+            int k=gainControl(j);set(k,e.p(k)+(target-e.p(k))*w);
+        }
+    }
+    // Contour: with one channel edited, the first Delete copies the other channel's
+    // values and a second Delete sets 0 dB. Vertex: Delete removes the filters.
+    void deleteSelected(){
+        if(sel.empty())return;
+        remember();
+        if(dev.id==8){for(int j:sel)set(Equalizer::base(j),0);sel.clear();hint="Filters removed";}
+        else{
+            bool split=e.p(0)>0,copied=false;
+            if(split&&deleteStage==0)for(int j:sel){
+                int other=4+31*(1-which)+j;
+                if(std::abs(e.p(other)-e.p(gainControl(j)))>1e-4f){set(gainControl(j),e.p(other));copied=true;}
+            }
+            if(copied){deleteStage=1;hint="Copied the other channel. Delete again for 0 dB";}
+            else{for(int j:sel)set(gainControl(j),0);deleteStage=0;hint="Bands reset to 0 dB";}
+        }
+        repaint();
+    }
+    void graphDown(const MouseEvent& ev){
+        downAt=ev.getPosition();deleteStage=0;
+        if(dev.id==0&&sculpt){remember();band=0;paintBrush(ev);return;}
+        int h=handleAt(ev.getPosition());
+        if(h<0&&dev.id==8&&std::abs(ev.y-yAt(0))<=12.f){
+            for(int i=0;i<Equalizer::bands;i++)if(!e.p(Equalizer::base(i))){
+                remember();h=i;int b=Equalizer::base(i);
+                set(b,1);set(b+1,hz(fracAt(ev.x))/std::exp2(e.p(3)/12.f));set(b+5,e.p(0)?float(which+1):0.f);break;
+            }
+            if(h<0){hint="All bands in use";return;}
+            sel={h};
+        }else if(h<0){sel.clear();rubbing=true;rubber=Rectangle<int>(downAt,downAt);return;}
+        else remember();
+        if(!selected(h))sel={h};
+        if(dev.id==8)choose(1+h);
+        startGrab();
+    }
+    void graphDrag(const MouseEvent& ev){
+        if(rubbing){
+            rubber=Rectangle<int>(downAt,ev.getPosition());sel.clear();
+            for(int j=0;j<bandCount();j++)if(bandShown(j)&&rubber.toFloat().expanded(1.f).contains(handle(j)))sel.push_back(j);
+            repaint();
+        }else if(grabbing)dragGroup(ev);
+    }
+    // Divide split lines in the plot. Geometry matches VisualRack.h: 20 Hz-20 kHz
+    // over 656 px from x=52. Only splits between two enabled bands are shown.
+    bool canDragSplits()const{return dev.id==5&&!spectrum;}
+    float splitX(float hz)const{return plot.getX()+52.f+656.f*std::log10(hz/20.f)/3.f;}
+    int nearestSplit(int x)const{
+        auto& r=static_cast<const Rack&>(e);
+        int found=-1;float best=9.f;
+        for(int s=0;s<4;s++){
+            bool higher=false;
+            for(int b=s+2;b<=5;b++)higher|=r.bandOn(b);
+            if(!r.bandOn(s+1)||!higher)continue;
+            float d=std::abs(splitX(r.splitFrequency(s))-float(x));
+            if(d<best){best=d;found=s;}
+        }
+        return found;
+    }
+    void dragSplit(int x){
+        auto& r=static_cast<const Rack&>(e);
+        float hz=20.f*std::pow(1000.f,(float(x)-plot.getX()-52.f)/656.f);
+        // Store the neighbour-limited value itself, so knob and line agree and
+        // splits cannot pass each other.
+        float norm=jlimit(0.f,1.f,r.effectiveSplit(splitDrag,jlimit(0.f,1.f,Rack::splitNorm(jlimit(60.f,12000.f,hz)))));
+        e.controls[r.crossover[splitDrag]].parameter->setValueNotifyingHost(norm);
+    }
+    // Every menu goes through here, so the offscreen test tool can pick an item
+    // synchronously (pwMenuHook) instead of opening a real popup window.
+    void popup(PopupMenu menu,Point<int> at,std::function<void(int)> done){
+        if(pwMenuHook){done(pwMenuHook(menu));return;}
+        menu.showMenuAsync(PopupMenu::Options().withTargetComponent(this).withTargetScreenArea({at.x,at.y,1,1}),
+            [self=Component::SafePointer<Panel>(this),done](int id){if(self)done(id);});
+    }
+    // Right-click menu on a control: type a value, or reset it to its default.
+    void controlMenu(int k,Point<int> screen){
+        auto& c=e.controls[k];
+        PopupMenu menu;
+        menu.addSectionHeader(c.label+"  "+display(k));
+        menu.addItem(1,"Enter value...");
+        menu.addItem(2,"Reset to default");
+        popup(menu,screen,[this,k](int id){
+            if(id==1)beginEntry(k);
+            if(id==2){remember();set(k,e.controls[k].initial);}
+        });
+    }
+    void beginEntry(int k){
+        int slot=-1;
+        for(int i=0;i<int(current.size());i++)if(current[i]==k)slot=i;
+        if(slot<0)return;
+        auto r=cell(slot);bool small=r.getHeight()<150;
+        entry=std::make_unique<TextEditor>();entryFor=k;
+        entry->setBounds(r.withTop(r.getBottom()-(small?36:60)).reduced(10,4));
+        entry->setJustification(Justification::centred);
+        entry->setFont(Font(FontOptions(small?15.f:18.f)));
+        entry->setColour(TextEditor::backgroundColourId,dark);entry->setColour(TextEditor::textColourId,fg);
+        entry->setColour(TextEditor::outlineColourId,accent);entry->setColour(TextEditor::focusedOutlineColourId,accent);
+        entry->setText(display(k),false);entry->selectAll();
+        entry->onReturnKey=[this]{commitEntry();};
+        entry->onEscapeKey=[this]{closeEntry();};
+        entry->onFocusLost=[this]{closeEntry();};
+        addAndMakeVisible(*entry);entry->grabKeyboardFocus();
+    }
+    // Parse with the parameter's own text-to-value, so typed text and display agree.
+    void commitEntry(){
+        if(!entry||entryFor<0)return;
+        auto* p=e.controls[entryFor].parameter;
+        auto text=entry->getText().trim();
+        if(text.isNotEmpty()){remember();p->beginChangeGesture();p->setValueNotifyingHost(jlimit(0.f,1.f,p->getValueForText(text)));p->endChangeGesture();}
+        closeEntry();
+    }
+    void closeEntry(){
+        if(!entry)return;
+        auto old=std::move(entry);entryFor=-1;
+        old->onFocusLost=nullptr;removeChildComponent(old.get());
+        MessageManager::callAsync([o=std::shared_ptr<TextEditor>(old.release())]{});
+        repaint();
+    }
+    bool keyPressed(const KeyPress& key)override{
+        auto mods=key.getModifiers();
+        auto code=CharacterFunctions::toUpperCase(juce_wchar(key.getKeyCode()));
+        if(mods.isCommandDown()&&!mods.isShiftDown()&&code=='Z'){travel(back,forward);hint="Undo";repaint();return true;}
+        if(mods.isCommandDown()&&(code=='Y'||(mods.isShiftDown()&&code=='Z'))){travel(forward,back);hint="Redo";repaint();return true;}
+        if(isEQ()&&(key.isKeyCode(KeyPress::deleteKey)||key.isKeyCode(KeyPress::backspaceKey))&&!sel.empty()){deleteSelected();return true;}
+        if(isEQ()&&key.isKeyCode(KeyPress::escapeKey)&&!sel.empty()){sel.clear();repaint();return true;}
+        if(isEQ()&&key.isKeyCode(KeyPress::tabKey)&&e.p(0)>0){
+            which^=1;deleteStage=0;if(channel)channel->setButtonText(which?"Edit B":"Edit A");
+            if(dev.id==0)choose(1+4*which);
+            repaint();return true;
+        }
+        return false;
+    }
     void mouseDown(const MouseEvent& ev)override{
-        finish();int k=find(ev.getPosition());
+        finish();closeEntry();grabKeyboardFocus();int k=find(ev.getPosition());
+        if(k>=0&&ev.mods.isPopupMenu()){controlMenu(k,ev.getScreenPosition());return;}
         if(k>=0){
             auto& c=e.controls[k];
             if(c.options.size()){
                 PopupMenu menu;
                 for(int j=0;j<c.options.size();j++)menu.addItem(j+1,c.options[j],true,j==int(e.p(k)));
-                menu.showMenuAsync(PopupMenu::Options().withTargetComponent(this).withTargetScreenArea({ev.getScreenX(),ev.getScreenY(),1,1}),
-                    [self=Component::SafePointer<Panel>(this),k](int id){if(self&&id>0){self->remember();self->set(k,float(id-1));}});
+                popup(menu,ev.getScreenPosition(),[this,k](int id){if(id>0){remember();set(k,float(id-1));}});
             }else{remember();drag=k;startVal=c.parameter->getValue();c.parameter->beginChangeGesture();}
-        }else if(plot.contains(ev.getPosition())&&(isEQ()||dev.id==2)){
-            remember();
-            if(dev.id==8){
-                band=nearest(ev.x,ev.y);
-                if(ev.mods.isPopupMenu()){if(band>=0)set(Equalizer::base(band),0);band=-1;return;}
-                if(band<0)for(int i=0;i<Equalizer::bands;i++)if(!e.p(Equalizer::base(i))){
-                    band=i;set(Equalizer::base(i),1);set(Equalizer::base(i)+5,e.p(0)?float(which+1):0.f);break;
-                }
-                if(band<0){hint="All bands in use";return;}
-                choose(1+band);
-            }else band=0;
-            mouseDrag(ev);
-        }
+        }else if(plot.contains(ev.getPosition())&&canDragSplits()&&!ev.mods.isPopupMenu()&&nearestSplit(ev.x)>=0){
+            remember();splitDrag=nearestSplit(ev.x);
+            e.controls[static_cast<const Rack&>(e).crossover[splitDrag]].parameter->beginChangeGesture();
+            dragSplit(ev.x);
+        }else if(plot.contains(ev.getPosition())&&isEQ()&&ev.mods.isPopupMenu()&&dev.id==8){
+            int j=handleAt(ev.getPosition());
+            if(j>=0){remember();set(Equalizer::base(j),0);sel.clear();}
+        }else if(plot.contains(ev.getPosition())&&isEQ()&&!ev.mods.isPopupMenu())graphDown(ev);
+        else if(plot.contains(ev.getPosition())&&dev.id==2){remember();band=0;mouseDrag(ev);}
     }
     void mouseDrag(const MouseEvent& ev)override{
+        if(splitDrag>=0){dragSplit(ev.x);return;}
         if(drag>=0){
             auto* p=e.controls[drag].parameter;
             p->setValueNotifyingHost(jlimit(0.f,1.f,startVal-ev.getDistanceFromDragStartY()/(ev.mods.isShiftDown()?2000.f:180.f)));
-        }else if(band>=0){
-            float x=fracAt(ev.x);
-            if(dev.id==2)set(1,hz(x));
-            if(dev.id==8){
-                int b=Equalizer::base(band);
-                set(b+1,hz(x)/std::exp2(e.p(3)/12.f));
-                if(e.p(b)>=4)set(b+3,.707f*std::exp2(dbAt(ev.y)/6));else set(b+2,dbAt(ev.y));
-            }
-            if(dev.id==0){
-                int mid=int(x*30+.5f),radius=ev.mods.isShiftDown()?3:0;
-                for(int i=jmax(0,mid-radius);i<=jmin(30,mid+radius);++i){
-                    int k=4+(e.p(0)?31*which:0)+i;
-                    set(k,e.p(k)+(dbAt(ev.y)-e.p(k))*std::exp(-.45f*(i-mid)*(i-mid)));
-                }
-            }
+        }else if(rubbing||grabbing)graphDrag(ev);
+        else if(band>=0){
+            if(dev.id==2)set(1,hz(fracAt(ev.x)));
+            else if(dev.id==0&&sculpt)paintBrush(ev);
         }
     }
     void mouseUp(const MouseEvent&)override{finish();}
@@ -350,6 +550,9 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     }
     void mouseWheelMove(const MouseEvent& ev,const MouseWheelDetails& wheel)override{
         int k=find(ev.getPosition());
+        if(plot.contains(ev.getPosition())&&dev.id==0&&sculpt){
+            brush=jlimit(.5f,8.f,brush*std::exp2(wheel.deltaY));hint="Brush size "+S(brush,1)+" bands";repaint();return;
+        }
         if(plot.contains(ev.getPosition())&&dev.id==8){int i=nearest(ev.x,ev.y);if(i>=0)k=Equalizer::base(i)+3;}
         if(k>=0){
             remember();auto& c=e.controls[k];auto* p=c.parameter;
