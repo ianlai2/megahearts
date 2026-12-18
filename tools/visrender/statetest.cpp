@@ -6,12 +6,22 @@
 // 3. The same state with its parameter entries in reverse order is accepted.
 // 4. A state with a duplicate ID, a missing ID or an unknown ID is rejected
 //    (the fresh instance keeps its defaults).
+// 5. Patches that still list the removed "midi" parameter load.
+// 6. Automation slots and MIDI CC bindings: assign, follow both ways, learn, save, clear.
+// 7. Default preset file applies to new instances; a broken one is ignored.
+// 9. Macro names: host title, save/restore, clear. 10. The host's Bypass parameter gives the
+//    input back exactly, delayed by the reported latency, also after settings that change it.
+// 8. Buses: names, mono layouts, aux channels and latency-matched bypass.
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
 
 juce::AudioProcessor* buildDevice(int);
 const char* pwDeviceName(int);
+void pwSetDefaultPreset(const juce::String&);
+void pwRenameMacro(juce::AudioProcessor*, int, const juce::String&);
+int pwMapping(juce::AudioProcessor*, const juce::String&, int, int);
+float pwControl(juce::AudioProcessor*, int, float);
 using juce::String;
 
 static int failures = 0;
@@ -64,6 +74,7 @@ static juce::ValueTree withoutHidden(juce::ValueTree v)
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    pwSetDefaultPreset("-");
     juce::Random rng(7);
     for (int id = 0; id < 10; ++id) {
         auto a = fresh(id);
@@ -139,6 +150,145 @@ int main()
         auto bad = v.createCopy();
         for (int i = 0; i < bad.getNumChildren(); ++i) if (bad.getChild(i).hasType("PARAM")) { bad.getChild(i).setProperty("id", "no_such_id", nullptr); break; }
         rejected(bad, "unknown parameter ID");
+    }
+    {
+        auto old = v.createCopy();
+        old.appendChild(juce::ValueTree("PARAM", { { "id", "midi" }, { "value", 0.0 } }), nullptr);
+        auto d = fresh(relay); auto bb = bytes(old);
+        d->setStateInformation(bb.getData(), int(bb.getSize()));
+        check(sameValues(*a, *d), "Relay: patch with the old midi entry loads");
+    }
+    auto sendCC = [](juce::AudioProcessor& p, int cc, int value) {
+        juce::AudioBuffer<float> buf(std::max(p.getTotalNumInputChannels(), p.getTotalNumOutputChannels()), 512);
+        buf.clear();
+        juce::MidiBuffer midi; midi.addEvent(juce::MidiMessage::controllerEvent(1, cc, value), 10);
+        p.processBlock(buf, midi);
+    };
+    for (int id : { 5, 6, 9 }) {
+        const String n = String(pwDeviceName(id)) + ": ";
+        auto p = fresh(id);
+        const int k = pwMapping(p.get(), "find", 0, 1), host = pwMapping(p.get(), "find", 0, 0), k2 = pwMapping(p.get(), "find", k + 1, 1);
+        const int s3 = findParam(*p, [](const String& t) { return t.startsWith("Automation slot 3 "); });
+        auto* slot = p->getParameters()[s3];
+        const float before = pwControl(p.get(), k, -1);
+        check(pwMapping(p.get(), "assign", k, 3) == 1 && pwMapping(p.get(), "slot", k, 0) == 3, n + "hidden control assigned to slot 3");
+        check(std::abs(pwControl(p.get(), k, -1) - before) < 1e-6f && std::abs(slot->getValue() - before) < 1e-6f, n + "assigning does not move the control");
+        check(pwMapping(p.get(), "assign", k2, 3) == 0, n + "occupied slot refused");
+        check(pwMapping(p.get(), "assign", host, 4) == 0, n + "host parameter refused");
+        slot->setValueNotifyingHost(1.f);
+        check(pwControl(p.get(), k, -1) == 1.f, n + "slot moves the control");
+        pwControl(p.get(), k, 0.f);
+        check(slot->getValue() == 0.f, n + "control moves the slot");
+        pwMapping(p.get(), "learn", k2, 0);
+        sendCC(*p, 21, 127);
+        check(pwMapping(p.get(), "cc", k2, 0) == 21 && pwControl(p.get(), k2, -1) == 1.f, n + "CC 21 learned and applied");
+        sendCC(*p, 22, 0);
+        check(pwControl(p.get(), k2, -1) == 1.f, n + "other controllers ignored");
+        auto st = save(*p); auto q = fresh(id);
+        q->setStateInformation(st.getData(), int(st.getSize()));
+        check(pwMapping(q.get(), "slot", k, 0) == 3 && pwMapping(q.get(), "cc", k2, 0) == 21 && tree(save(*q)).isEquivalentTo(tree(st)), n + "mappings survive save/restore");
+        sendCC(*q, 21, 0);
+        check(pwControl(q.get(), k2, -1) == 0.f, n + "restored CC binding works");
+        auto plain = tree(st); plain.removeChild(plain.getChildWithName("MAPPINGS"), nullptr);
+        auto bb = bytes(plain); q->setStateInformation(bb.getData(), int(bb.getSize()));
+        check(pwMapping(q.get(), "slot", k, 0) == 0 && pwMapping(q.get(), "cc", k2, 0) == -1, n + "patch without mappings clears them");
+    }
+    for (int id : { 5, 6, 9 }) {
+        const String n = String(pwDeviceName(id)) + ": ";
+        auto p = fresh(id), q = fresh(id);
+        const int host = findParam(*p, [](const String& t) { return t == "Macro 2"; });
+        int k = -1;
+        for (int i = 0; i < 400 && k < 0; ++i) { if (pwMapping(p.get(), "cc", i, 0) == -1) { pwRenameMacro(p.get(), i, "Growl"); if (p->getParameters()[host]->getName(100) == "Growl") k = i; } }
+        auto st = save(*p); q->setStateInformation(st.getData(), int(st.getSize()));
+        check(k >= 0 && q->getParameters()[host]->getName(100) == "Growl" && sameValues(*p, *q), n + "macro name reaches the host and survives save/restore");
+        auto plain = tree(st); plain.removeChild(plain.getChildWithName("MACROS"), nullptr); auto bb = bytes(plain);
+        q->setStateInformation(bb.getData(), int(bb.getSize()));
+        check(q->getParameters()[host]->getName(100) == "Macro 2", n + "patch without names restores Macro 2");
+    }
+    {
+        auto file = juce::File::createTempFile(".pwp");
+        file.replaceWithText(v.toXmlString());
+        pwSetDefaultPreset(file.getFullPathName());
+        check(sameValues(*a, *fresh(relay)), "Relay: default preset applies to a new instance");
+        file.replaceWithText("not a patch");
+        check(atDefaults(*fresh(relay)), "Relay: broken default preset ignored");
+        pwSetDefaultPreset("-"); file.deleteFile();
+    }
+    using Set = juce::AudioChannelSet;
+    for (int id = 0; id < 10; ++id) {
+        const String n = String(pwDeviceName(id)) + ": ";
+        const bool side = id == 0 || id == 5 || id == 8 || id == 9;
+        std::unique_ptr<juce::AudioProcessor> p(buildDevice(id));
+        const int ins = p->getBusCount(true), outs = p->getBusCount(false);
+        check(ins == (id == 6 ? 0 : side ? 2 : 1) && outs == (id == 5 ? 6 : 1) && p->getBus(false, 0)->getName() == "Out"
+              && (id == 6 || p->getBus(true, 0)->getName() == "In"), n + "bus count and names");
+        if (id == 6) continue;
+        // Full default layout with noise on the sidechain against the plain stereo layout.
+        auto run = [&](juce::AudioProcessor& q, bool bypass, bool mono, bool noise) {
+            q.prepareToPlay(48000, 256);
+            juce::Random r(3), r2(4);
+            const int total = std::max(q.getTotalNumInputChannels(), q.getTotalNumOutputChannels());
+            const int mainIn = q.getMainBusNumInputChannels(), mainOut = q.getMainBusNumOutputChannels();
+            std::vector<float> out; float spill = 0;
+            for (int b = 0; b < 40; ++b) {
+                juce::AudioBuffer<float> buf(total, 256); buf.clear();
+                for (int i = 0; i < 256; ++i) {
+                    float x = r.nextFloat() * .2f - .1f, y = mono ? x : r.nextFloat() * .2f - .1f;
+                    buf.setSample(0, i, x); if (mainIn > 1) buf.setSample(1, i, y);
+                    if (noise) for (int c = mainIn; c < q.getTotalNumInputChannels(); ++c) buf.setSample(c, i, r2.nextFloat());
+                }
+                juce::MidiBuffer midi;
+                if (bypass) q.processBlockBypassed(buf, midi); else q.processBlock(buf, midi);
+                for (int i = 0; i < 256; ++i) out.push_back(buf.getSample(0, i));
+                if (mainOut > 1) for (int i = 0; i < 256; ++i) out.push_back(buf.getSample(1, i));
+                for (int c = mainOut; c < total; ++c) spill = std::max(spill, buf.getMagnitude(c, 0, 256));
+            }
+            return std::make_pair(out, spill);
+        };
+        auto plain = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
+        auto lay = plain->getBusesLayout();
+        for (int i = 1; i < lay.inputBuses.size(); ++i) lay.inputBuses.getReference(i) = Set::disabled();
+        for (int i = 1; i < lay.outputBuses.size(); ++i) lay.outputBuses.getReference(i) = Set::disabled();
+        check(plain->setBusesLayout(lay), n + "aux buses may be disconnected");
+        for (bool bypass : { false, true }) {
+            auto x = run(*p, bypass, false, true), y = run(*plain, bypass, false, false);
+            check(x.first == y.first && x.second == 0.f, n + (bypass ? "bypassed" : "processed") + " main output ignores the aux buses, unused channels silent");
+        }
+        {
+            auto q = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
+            q->setPlayConfigDetails(2, 2, 48000, 256); q->prepareToPlay(48000, 256);
+            juce::Random set(5), r(6);
+            for (auto* x : q->getParameters()) if (x != q->getBypassParameter() && !x->isBoolean()) x->setValueNotifyingHost(.2f + .6f * set.nextFloat());
+            q->getBypassParameter()->setValueNotifyingHost(1.f);
+            const int lat = q->getLatencySamples();
+            std::vector<float> in, got; float wet = 0;
+            for (int b = 0; b < 40; ++b) {
+                if (b == 20) q->getBypassParameter()->setValueNotifyingHost(0.f);
+                if (b == 22) q->getBypassParameter()->setValueNotifyingHost(1.f);
+                juce::AudioBuffer<float> buf(2, 256); juce::MidiBuffer midi;
+                for (int i = 0; i < 256; ++i) { float x = r.nextFloat() * .2f - .1f; buf.setSample(0, i, x); buf.setSample(1, i, -x); in.push_back(x); }
+                q->processBlock(buf, midi);
+                for (int i = 0; i < 256; ++i) got.push_back(buf.getSample(0, i));
+            }
+            bool same = true;
+            for (int i = lat; i < int(in.size()); ++i) {
+                const int b = i / 256; const bool dry = b < 20 || b >= 22;
+                if (dry) same &= got[size_t(i)] == in[size_t(i - lat)]; else wet = std::max(wet, std::abs(got[size_t(i)] - in[size_t(i - lat)]));
+            }
+            if (!same || wet <= 1e-4f) std::cout << "      same " << same << ", wet difference " << wet << "\n";
+            check(same && wet > 1e-4f, n + "Bypass parameter returns the input at the reported latency (" + String(lat) + "), no gap after switching");
+        }
+        auto monoIn = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
+        auto ml = monoIn->getBusesLayout(); ml.inputBuses.getReference(0) = Set::mono();
+        bool ok = monoIn->setBusesLayout(ml);
+        auto two = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
+        check(ok && run(*monoIn, false, true, true).first == run(*two, false, true, true).first, n + "mono in, stereo out equals the same signal on both inputs");
+        auto monoBoth = std::unique_ptr<juce::AudioProcessor>(buildDevice(id));
+        ml.outputBuses.getReference(0) = Set::mono(); ok = monoBoth->setBusesLayout(ml);
+        auto m1 = run(*monoBoth, false, true, true).first; auto m2 = run(*two, false, true, true).first;
+        bool same = ok && m1.size() * 2 == m2.size();
+        for (size_t b = 0; same && b < 40; ++b) for (size_t i = 0; i < 256; ++i) same &= m1[b * 256 + i] == m2[b * 512 + i];
+        check(same, n + "mono in and out equals the left channel");
     }
     std::cout << (failures ? "RESULT FAIL " : "RESULT PASS ") << failures << " failure(s)\n";
     return failures ? 1 : 0;

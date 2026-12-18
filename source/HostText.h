@@ -27,6 +27,23 @@ constexpr float gainUnity = 0.73137946f;
 inline float gainAmp(float norm) {
     return norm == gainUnity ? 1.f : float(gainAmpD(double(norm)));
 }
+// Audio coefficients with the references' single-precision rounding, read from
+// their output with a constant 1.0 at the input (300 gain/pan pairs). Both factors
+// are one float step off at their neutral values (1.0000001 and 0.99999994) and
+// multiply to exactly 1. What remains is the last-bit rounding of the references'
+// own sine and exponential, which shows only when the output is near or above full
+// scale (see Rack-QA.md).
+inline float gainCoef(float norm) {
+    const float product = norm * 4.16271251f; // ln(1 + 20*sqrt(10))
+    return std::max(0.f, (float(std::exp(double(product))) - 1.f) * .05f);
+}
+struct PanCoef { float left, right; };
+inline PanCoef panCoef(float norm) {
+    constexpr float quarter = .78539816f, root2 = 1.41421356f;
+    const float position = 2.f * norm - 1.f;
+    const float l = (1.f - position) * quarter, r = (1.f + position) * quarter;
+    return {float(std::sin(double(l))) * root2, float(std::sin(double(r))) * root2};
+}
 inline S dbText(double amp) {
     if (!(amp > 0)) return minus() + "Inf dB";
     return fmt("%+.2f", 20. * std::log10(amp)) + nb() + "dB";
@@ -166,6 +183,8 @@ inline int integer(Engine& e, const S& group, const S& label, const S& hostName,
     auto& c = e.at(k);
     c.hostName = hostName;
     c.toText = [](float v, int) { return S(juce::roundToInt(v)); };
+    c.hostSteps = hi - lo + 1;
+    c.normText = [lo, hi](double t, int) { return S(int(std::floor(lo + t * (hi - lo) + .5))); };
     return k;
 }
 // Hidden (non-host) control with a stable readable state ID "x.<group>.<label>".

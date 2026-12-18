@@ -1,6 +1,7 @@
 #pragma once
 #include "Engine.h"
 #include "HostText.h"
+#include "OrbitStep.h"
 #include <array>
 #include <cmath>
 #include <algorithm>
@@ -24,7 +25,9 @@ struct Orbit final : Engine
     float sr = 48000, glide = 1, rootHz = 261.6256f;
     static float clip(float a, float l=0.f, float h=1.f) { return std::clamp(a,l,h); }
     static float frac(float a) { return a-std::floor(a); }
-    static float hz(float n) { return 440.f*std::exp2((n-69.f)/12.f); }
+    // Note to Hz in float, anchored at 6.875 Hz (note -3). Matches the reference's
+    // measured oscillator increments to the last bit at 20 of 21 notes tested.
+    static float hz(float n) { return 6.875f*std::exp2((n+3.f)*(1.f/12.f)); }
     // Glide time from the normalised host value, in float as the reference
     // computes it (matches its text at all 2001 measured points).
     static float glideTimeMs(float norm) { return 50.f*(std::exp(norm*std::log(101.f))-1.f); }
@@ -32,16 +35,14 @@ struct Orbit final : Engine
     Orbit()
     {
         using namespace hosttext;
-        // The reference never prints a negative zero: "+0.00 dB" at the default.
-        auto gainDb=[](double v) { auto t=gainText(v); return t.startsWith(minus()+"0.00")?S("+")+t.substring(1):t; };
         // 1. Host parameters, identical to the reference list (93 here, plus the
         //    suite's trailing MIDI parameter; Bypass is first, as in the reference).
         bypassId=flag(*this,"Voice","Bypass","Bypass","Off","On");
         at(bypassId).bypass=true;
-        at(bypassId).toText=[](float v,int){ return S(v>=.5f?"On":"Off"); };
+        at(bypassId).normText=[](double v,int){ return S(v>.5?"On":"Off"); };
         for (int i=0;i<3;++i) {
             const S g="Lane "+S(i+1), h="Lane "+S(i+1)+" > ";
-            laneGain[i]=raw(*this,g,"Gain",h+"Gain",gainUnity,gainDb);
+            laneGain[i]=raw(*this,g,"Gain",h+"Gain",gainUnity,gainText);
             laneMix[i]=raw(*this,g,"Mix",h+"Mix",1.f,percentText);
         }
         for (int i=0;i<8;++i) {
@@ -53,12 +54,15 @@ struct Orbit final : Engine
         wheels=pitchWheel;
         masterPitch=raw(*this,"Voice","Master pitch","Master Pitch",.5f,pitchText);
         polyphony=integer(*this,"Voice","Polyphony","Polyphony Voices",1,poly,8);
+        at(polyphony).hostSteps=poly;
+        at(polyphony).normText=[](double v,int){ return S(1+int(std::floor(double(float(v))*(poly-1)+.5))); };
         voice=polyphony;
         monoMode=pick(*this,"Voice","Mono","Monophonic Mode",{"Legato","Retrig"},1);
         glideOn=flag(*this,"Voice","Glide","Glide Enabled","Off","On");
         glideMode=pick(*this,"Voice","Glide mode","Glide Mode",{"Always","Legato"},0);
+        at(monoMode).hostSteps=at(glideMode).hostSteps=2;
         glideTime=raw(*this,"Voice","Glide time","Glide Time",0.23804629f,[](double v){ return msText(double(glideTimeMs(float(v)))); });
-        masterGain=raw(*this,"Voice","Master gain","Master Gain",gainUnity,gainDb);
+        masterGain=raw(*this,"Voice","Master gain","Master Gain",gainUnity,gainText);
         for (int i=0;i<3;++i) {
             mute[i]=flag(*this,"Mixer","Mute "+S(i+1),"Lane "+S(i+1)+" > Mute","false","true");
             solo[i]=flag(*this,"Mixer","Solo "+S(i+1),"Lane "+S(i+1)+" > Solo","false","true");
@@ -95,14 +99,14 @@ struct Orbit final : Engine
         }
         for (int i=0; i<2; ++i) {
             Str t=i?"Mod ":"Amp ";
-            auto first=add("Envelopes",t+"attack",.1f,8000,5,.1f,"ms",150);
+            auto first=add("Envelopes",t+"attack",.1f,8000,10,.1f,"ms",150);
             if (!i) env=first;
-            add("Envelopes",t+"decay",1,8000,200,.1f,"ms",250);
-            add("Envelopes",t+"sustain",0,1,i?0.f:.8f);
-            add("Envelopes",t+"release",1,12000,160,.1f,"ms",300);
+            add("Envelopes",t+"decay",1,8000,100,.1f,"ms",250);
+            add("Envelopes",t+"sustain",0,1,1);
+            add("Envelopes",t+"release",1,12000,100,.1f,"ms",300);
         }
         bendRange=add("Voice","Bend range",0,48,2,1,"st");
-        velocitySens=add("Voice","Velocity",0,1,1);
+        velocitySens=add("Voice","Velocity",0,1,0);
         sample=add("Sample","Root",0,127,60,1);
         add("Sample","Start",0,.999f,0);
         add("Sample","Length",.001f,1,1);
@@ -235,7 +239,8 @@ struct Orbit final : Engine
     };
     struct Grain { double pos=0, speed=0; float phase=1, step=0, pan=0; };
     struct Generator {
-        float phase[stacks]{}, previous=0, noise=0, oldNoise=0, timer=0;
+        double travel[stacks]{}, origin[stacks]{}; // cycles since note start, start phase
+        float previous=0, noise=0, oldNoise=0, timer=0;
         double cursor[stacks]{};
         Grain grains[8];
     };
@@ -283,7 +288,7 @@ struct Orbit final : Engine
                     pick->gen[i].noise=rnd();
                     pick->gen[i].oldNoise=rnd();
                 }
-                for (auto& phase: pick->gen[i].phase) phase=frac(rnd()*.5f*val[xmod+4*i+3]);
+                for (int j=0;j<stacks;++j) pick->gen[i].travel[j]=pick->gen[i].origin[j]=frac(rnd()*.5f*val[xmod+4*i+3]);
             }
         }
         lastNote=float(note);
@@ -321,6 +326,40 @@ struct Orbit final : Engine
         if (phase<inc) { float t=phase/inc-1; return -t*t; }
         if (phase>1-inc) { float t=(phase-1)/inc+1; return t*t; }
         return 0;
+    }
+    // Residual of every band-limited edge of height -1 at phase `edge` that the
+    // oscillator has crossed since `origin` (up to 64 samples back), plus the one
+    // it is about to cross within the next sample.
+    static float edges(double travel,double origin,float dt,double edge) {
+        const double turns=travel-edge;
+        const double whole=std::floor(turns);
+        const float ph=float(turns-whole), inv=1.f/dt;
+        const int crossed=int(std::min(64.,whole-std::floor(origin-edge)));
+        float sum=0;
+        for(int k=0;k<crossed;++k) {
+            const float u=(ph+float(k))*inv+1.f;
+            if(u>=float(orbitstep::length)) break;
+            sum+=1.f-orbitstep::at(u);
+        }
+        const float ahead=float(turns-whole-1.)*inv+1.f;
+        if(ahead>0) sum-=orbitstep::at(ahead);
+        return sum;
+    }
+    // Saw and pulse with the band-limited step of OrbitStep.h. Forward phase only.
+    static float stepWave(int type,double travel,double origin,float dt,float shape) {
+        if(type==3) {
+            // The saw starts half way up its ramp, so its fundamental starts like a sine.
+            const double t=travel+.5;
+            float ph=float(t-std::floor(t));
+            if(shape!=.5f) {
+                const float pivot=.05f+.9f*shape;
+                ph=ph<pivot?.5f*ph/pivot:.5f+.5f*(ph-pivot)/(1-pivot);
+            }
+            return 2*ph-1+2*(edges(travel,origin,dt,.5)-orbitstep::delay*dt);
+        }
+        const float width=.02f+.96f*shape, ph=float(travel-std::floor(travel));
+        // Pulse without its DC component.
+        return (ph<width?1.f:-1.f)-(2*width-1)+2*(edges(travel,origin,dt,width)-edges(travel,origin,dt,0));
     }
     static float shapeWave(int type,float t,float dt,float shape) {
         // Move the midpoint of the cycle without changing the cycle length.
@@ -412,9 +451,11 @@ struct Orbit final : Engine
         else for (int j=0;j<n;++j) {
             float freq=f*detune[i][j];
             float dt=clip(freq/sr,-.48f,.48f);
-            float phase=frac(gen.phase[j]+(mode==0?2*cross:0));
-            float next=gen.phase[j]+dt;
-            gen.phase[j]=frac(next);
+            const double place=gen.travel[j]+(mode==0?2*cross:0);
+            const float phase=float(place-std::floor(place));
+            const double before=std::floor(gen.travel[j]);
+            gen.travel[j]+=dt;
+            const bool turned=std::floor(gen.travel[j])!=before;
             Pair y;
             if(type==9) y=sampler(gen.cursor[j],(freq/rootHz)*audio->rate/sr,held);
             else {
@@ -427,9 +468,10 @@ struct Orbit final : Engine
                 } else if (type==8) {
                     const float t=shape>0?clip(phase/shape):1;
                     value=gen.oldNoise+(gen.noise-gen.oldNoise)*t*t*(3-2*t);
-                    if (next>=1 || next<0) { gen.oldNoise=gen.noise; gen.noise=rnd(); }
+                    if (turned) { gen.oldNoise=gen.noise; gen.noise=rnd(); }
                 } else if(type==6) value=audio->table(phase,shape,256<<int(val[sample+10]));
-                else value=shapeWave(type,phase,std::abs(dt),shape);
+                else if((type==3 || type==4) && dt>1.0e-6f) value=stepWave(type,place,gen.origin[j],dt,shape);
+                else value=shapeWave(type,type==3?frac(phase+.5f):type==2?frac(phase+.25f):phase,std::abs(dt),shape);
                 y={value,value};
             }
             y.pan(1,spread[i][j]*a[10]);
@@ -564,8 +606,9 @@ struct Orbit final : Engine
             }
             if (a[0]==7 || a[0]==8 || a[0]==10) { spread[i][0]=0; detune[i][0]=1; }
         }
-        // Leave 12 dB of internal headroom for polyphony at unity master gain.
-        float gain=.25118864f*hosttext::gainAmp(val[masterGain]);
+        // Each note plays at a quarter of full scale at unity gain, like the
+        // reference's default output module. No output limiting, also like it.
+        float gain=.25f*hosttext::gainAmp(val[masterGain]);
         auto l=stereo.getWritePointer(0), r=stereo.getWritePointer(1);
         auto iter=midi.begin();
         for(int frame=0;frame<stereo.getNumSamples();++frame) {
@@ -580,8 +623,8 @@ struct Orbit final : Engine
             }
             Pair out;
             for(int i=0;i<int(val[polyphony]);++i) if(voices[i].note>=0) out.add(renderVoice(voices[i]));
-            l[frame]=std::tanh(out.l*gain);
-            r[frame]=std::tanh(out.r*gain);
+            l[frame]=out.l*gain;
+            r[frame]=out.r*gain;
         }
     }
 };

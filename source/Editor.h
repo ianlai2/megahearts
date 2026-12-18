@@ -1,9 +1,11 @@
 // Included inside namespace pw in Suite.cpp
-struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropTarget {
+struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     Processor& dev;
     Engine& e;
     Colour accent,fg{0xffecf0f6},muted{0xff96a5b5},dark{0xff101419},tile{0xff20262e};
-    StringArray pages;
+    StringArray pages;                   // control groups in creation order; dev.page indexes this
+    std::vector<int> order;              // list row -> page: the editor's own order
+    std::vector<StringArray> picks;      // option names of controls that are choices on a 0..1 range
     std::vector<int> current;
     ListBox nav;
     OwnedArray<TextButton> buttons;
@@ -20,26 +22,52 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     // Graph tools for Contour (31 fixed bands) and Vertex (up to 32 filters).
     std::vector<int> sel;                // selected bands
     std::vector<std::array<float,4>> grab; // start values per selected band: Hz, gain, Q, slope
-    bool sculpt=false,rubbing=false,grabbing=false;
+    bool sculpt=false,pencil=false,rubbing=false,grabbing=false;
+    Point<int> penAt;
+    int addShape=1;                      // Vertex: type for new filters (0 = chosen by position)
+    int matchAmount=100,matchDetail=2;   // Contour Match: percent; 0 broad, 1 medium, 2 every band
+    bool matchInvert=false;
+    // Visible range of the EQ graphs: pan and zoom on the axis labels.
+    float viewLo=20,viewHi=20000,viewDb=0,viewZoom=1;
+    int axisDrag=0;                      // 1 frequency, 2 gain, 3 both (middle button)
+    std::array<float,3> axisStart{};
     float brush=1.5f;                    // sculpt brush width (bands, standard deviation)
     int deleteStage=0;                   // Contour two-step Delete with one channel edited
     Point<int> downAt;
     Rectangle<int> rubber;
     TextButton* tool=nullptr;
+    int analyzerMode=0;                  // 0 exact, 1 third-octave bars, 2 octave bars
+    float falloff=1.6f;                  // dB per timer tick (25 Hz)
     std::unique_ptr<TextEditor> entry;   // value typed from the context menu
     int entryFor=-1;
+    int nameFor=-1;                      // macro being renamed in the entry field
+    int envDrag=-1,envSet=0;             // Orbit envelope point 0-2, and which of the two envelopes
+    std::array<float,4> envStart{};
+    float envScale=1;
+    bool keysOpen=false;                 // Orbit keyboard over the plot
+    int keysLow=36,keyHeld=-1;
     static constexpr int N=Processor::fftN;
     dsp::FFT fft{12};
     dsp::WindowingFunction<float> window{N,dsp::WindowingFunction<float>::hann};
     std::array<float,N*2> scratch{};
-    std::array<float,N/2> levels{},reference{};
-    explicit Panel(Processor& proc):AudioProcessorEditor(proc),dev(proc),e(*proc.eng),accent(inks[proc.id]){
+    std::array<float,N/2> levels{},reference{},sideLevels{};
+    int refSource=0;                     // 0 held spectrum, 1 live sidechain
+    explicit Panel(Processor& proc):dev(proc),e(*proc.eng),accent(inks[proc.id]){
         setSize(1016,690);
-        for(auto& c:e.controls)pages.addIfNotAlreadyThere(c.group);
+        for(auto& c:e.controls){
+            if(!rackHidesGroup(c.group))pages.addIfNotAlreadyThere(c.group);
+            StringArray names;
+            if(c.options.isEmpty()&&!c.boolean&&c.normText&&c.hostSteps>=2&&c.hostSteps<=16)
+                for(int i=0;i<c.hostSteps;i++)names.add(c.normText(double(i)/(c.hostSteps-1),64));
+            picks.push_back(names);
+        }
+        for(int i=0;i<pages.size();i++)order.push_back(i);
+        if(dev.id==5||dev.id==6||dev.id==9)
+            std::stable_sort(order.begin(),order.end(),[this](int a,int b){return pageRank(pages[a])<pageRank(pages[b]);});
         nav.setModel(this);nav.setRowHeight(30);nav.setColour(ListBox::backgroundColourId,Colour(0xff161b21));
         nav.setBounds(12,109,162,536);addAndMakeVisible(nav);
-        nav.updateContent();choose(dev.page);
-        levels.fill(-100);
+        nav.updateContent();choose(dev.page<0?order[0]:dev.page);
+        levels.fill(-100);sideLevels.fill(-110);
         auto button=[&](S name,int x,int y,int w,std::function<void()> action){
             auto* b=buttons.add(new TextButton(name));addAndMakeVisible(b);b->setBounds(x,y,w,28);
             b->setColour(TextButton::buttonColourId,tile);b->setColour(TextButton::textColourOffId,fg);
@@ -69,37 +97,67 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
                 which^=1;channel->setButtonText(which?"Edit B":"Edit A");
                 if(dev.id==0)choose(1+4*which);
             });
-            button("Capture",280,72,84,[this]{
-                if(*std::max_element(levels.begin(),levels.end())<-80){hint="Feed audio through the EQ to capture a reference";return;}
-                reference=levels;refOn=true;hint="Reference spectrum held";});
-            button("Clear ref",369,72,84,[this]{refOn=false;hint={};});
+            button("Reference",280,72,84,[this]{referenceMenu(Desktop::getMousePosition());});
+            button("Clear ref",369,72,84,[this]{refOn=false;refSource=0;hint={};});
             if(dev.id==0){
-                button("Match",458,72,76,[this]{match();});
-                tool=button("Select",539,72,84,[this]{sculpt=!sculpt;tool->setButtonText(sculpt?"Sculpt":"Select");
-                    sel.clear();hint=sculpt?"Sculpt: drag to paint bands, scroll for brush size":"Select: drag bands, drag empty space to select";repaint();});
+                button("Match",458,72,76,[this]{matchMenu(Desktop::getMousePosition());});
+                tool=button("Select",539,72,84,[this]{
+                    if(sculpt)sculpt=false;else if(pencil){pencil=false;sculpt=true;}else pencil=true;
+                    tool->setButtonText(sculpt?"Sculpt":pencil?"Pencil":"Select");sel.clear();
+                    hint=sculpt?"Sculpt: drag to paint bands, scroll for brush size":pencil?"Pencil: draw the curve freehand":"Select: drag bands, drag empty space to select";repaint();});
             }
+            if(dev.id==8)tool=button("Add: Peak",458,72,130,[this]{addMenu(Desktop::getMousePosition());});
         }else if(dev.id!=2){
             scope=button("Spectrum",838,72,96,[this]{spectrum=!spectrum;scope->setButtonText(spectrum?"Device":"Spectrum");});
         }
         setWantsKeyboardFocus(true);
+        installPresetUI();
         startTimerHz(25);
     }
     ~Panel()override{stopTimer();nav.setModel(nullptr);finish();}
+    // Presets.h and EditorInput.h are members of Panel, owned by Codex (issue #4).
+    #include "EditorInput.h"
+    #include "Presets.h"
+    // Owned by mh-vqa-rack: Divide and Relay lane buttons, slots and modulation.
+    #include "EditorSlots.h"
+    #include "EditorModulation.h"
+    // Sources first, then lanes or bands, mixing, macros, modulators and automation.
+    // Groups that are not listed (lanes, bands) keep their own order in the middle.
+    static int pageRank(const S& page){
+        static const char* before[]={"Generator","Sample","Cross mod","Voice","Crossover","Routing"};
+        static const char* after[]={"Mixer","Macros","Envelopes","LFO","ENV","MIDI","Pitch","Matrix","Automation"};
+        for(int i=0;i<6;i++)if(page.startsWith(before[i]))return i;
+        for(int i=0;i<9;i++)if(page.startsWith(after[i]))return 7+i;
+        return 6;
+    }
+    // Controls with a few named options are drawn as a box that opens a menu, also when
+    // the host sees them as a stepped 0..1 parameter.
+    const StringArray& items(int k)const{auto& c=e.controls[size_t(k)];return c.options.size()?c.options:picks[size_t(k)];}
+    int itemIndex(int k)const{
+        auto& c=e.controls[size_t(k)];if(c.options.size())return int(e.p(k));
+        const int n=picks[size_t(k)].size();return jlimit(0,n-1,int(std::floor(c.parameter->getValue()*float(n-1)+.5f)));
+    }
+    void setItem(int k,int i){
+        const int n=items(k).size();i=jlimit(0,n-1,i);
+        set(k,e.controls[size_t(k)].options.size()?float(i):float(i)/float(n-1));
+    }
     bool isEQ()const{return dev.id==0||dev.id==8;}
-    void remember(){
+    void remember(){record(dev.snapshot());}
+    void record(ValueTree before){
         if(back.size()>=50)back.erase(back.begin());
-        back.push_back(dev.snapshot());forward.clear();hint={};
+        back.push_back(before);forward.clear();hint={};
     }
     void travel(std::vector<ValueTree>& from,std::vector<ValueTree>& to){
         if(from.empty())return;
-        to.push_back(dev.snapshot());dev.apply(from.back());from.pop_back();hint={};
+        to.push_back(dev.snapshot());dev.apply(from.back());from.pop_back();rackTick();hint={};
     }
     bool isInterestedInFileDrag(const StringArray& paths)override{
-        return paths.size()==1&&((dev.supportsFile()&&paths[0].endsWithIgnoreCase(".wav"))||paths[0].endsWithIgnoreCase(".pwp"));
+        return paths.size()==1&&(((dev.supportsFile()||isEQ())&&paths[0].endsWithIgnoreCase(".wav"))||paths[0].endsWithIgnoreCase(".pwp"));
     }
     void filesDropped(const StringArray& paths,int,int)override{if(isInterestedInFileDrag(paths))read(File(paths[0]));}
     void read(File f){
         if(!f.existsAsFile())return;
+        if(f.hasFileExtension("wav")&&isEQ()){referenceFrom(f);repaint();return;}
         if(f.hasFileExtension("wav")&&dev.supportsFile()){
             AudioFormatManager manager;manager.registerBasicFormats();
             std::unique_ptr<AudioFormatReader> r(manager.createReaderFor(f));
@@ -107,8 +165,11 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
             remember();dev.setFile(f.getFullPathName());hint="Loaded "+f.getFileName();return;
         }
         if(f.getSize()>4000000){hint="Patch too large";return;}
-        auto v=ValueTree::fromXml(f.loadFileAsString());remember();
-        hint=dev.apply(v)?"Loaded "+f.getFileName():"Incompatible patch for "+dev.getName();
+        // Only a patch that loads becomes an undo step; a rejected one keeps Redo.
+        auto before=dev.snapshot();
+        bool ok=dev.apply(ValueTree::fromXml(f.loadFileAsString()));
+        if(ok)record(before);
+        hint=ok?"Loaded "+f.getFileName():"Incompatible patch for "+dev.getName();repaint();
     }
     void file(int kind){
         chooser=std::make_unique<FileChooser>(kind==0?"Import WAV":kind==1?"Load patch":"Save patch",File{},kind==0?"*.wav":"*.pwp");
@@ -124,11 +185,13 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         dev.page=jlimit(0,pages.size()-1,index);
         current.clear();
         for(int k=0;k<int(e.controls.size());k++)if(e.controls[k].group==pages[dev.page])current.push_back(k);
+        rackPage();
         if(dev.id==0 && dev.page>0){which=dev.page>=5;if(channel)channel->setButtonText(which?"Edit B":"Edit A");}
-        nav.selectRow(dev.page);nav.scrollToEnsureRowIsOnscreen(dev.page);repaint();
+        const int row=int(std::find(order.begin(),order.end(),dev.page)-order.begin());
+        nav.selectRow(row);nav.scrollToEnsureRowIsOnscreen(row);repaint();
     }
     int getNumRows()override{return pages.size();}
-    void selectedRowsChanged(int row)override{if(row>=0&&dev.page!=row)choose(row);}
+    void selectedRowsChanged(int row)override{if(isPositiveAndBelow(row,int(order.size()))&&dev.page!=order[size_t(row)])choose(order[size_t(row)]);}
     void text(Graphics& g,S str,Rectangle<int> r,float size,Colour col,int align=Justification::centredLeft,bool bold=false){
         g.setColour(col);g.setFont(Font(FontOptions(size,bold?Font::bold:Font::plain)));
         g.drawFittedText(str,r,align,1,.78f);
@@ -137,51 +200,233 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         if(row>=pages.size())return;
         if(sel){g.setColour(accent.withAlpha(.13f));g.fillRoundedRectangle(0,1,float(w),float(h-2),5);g.setColour(accent);g.fillRect(0,5,3,h-10);}
         text(g,S(row+1).paddedLeft('0',2),{10,0,24,h},12,sel?accent:muted);
-        text(g,pages[row],{36,0,w-41,h},14,sel?accent:fg,Justification::centredLeft,sel);
+        text(g,pages[order[size_t(row)]],{36,0,w-41,h},14,sel?accent:fg,Justification::centredLeft,sel);
     }
     void timerCallback()override{
+        rackTick();
+        refreshPresetUI();
         int w=dev.head.load();
         for(int j=0;j<N;j++)scratch[j]=dev.audio[(w+j)%N].load(std::memory_order_relaxed);
-        window.multiplyWithWindowingTable(scratch.data(),N);fft.performFrequencyOnlyForwardTransform(scratch.data(),true);
-        for(int j=0;j<N/2;j++)levels[j]=std::max(levels[j]-1.6f,Decibels::gainToDecibels(2*scratch[j]/N,-110.f));
+        analyse(levels);
+        if(isEQ()&&dev.sideActive){
+            w=dev.sideHead.load();
+            for(int j=0;j<N;j++)scratch[j]=dev.sideAudio[size_t((w+j)%N)].load(std::memory_order_relaxed);
+            analyse(sideLevels);
+        }else for(auto& v:sideLevels)v=std::max(v-falloff,-110.f);
+        if(refOn&&refSource==1)reference=sideLevels;
         repaint();
     }
-    float hz(float frac)const{return 20*std::pow(1000.f,frac);}
-    float norm(float freq)const{return std::log10(freq/20)/3;}
+    void analyse(std::array<float,N/2>& into){
+        window.multiplyWithWindowingTable(scratch.data(),N);fft.performFrequencyOnlyForwardTransform(scratch.data(),true);
+        for(int j=0;j<N/2;j++)into[j]=std::max(into[j]-falloff,Decibels::gainToDecibels(2*scratch[j]/N,-110.f));
+    }
+    // Contour and Vertex: where the reference spectrum comes from.
+    void hold(const std::array<float,N/2>& from,S done,S silent){
+        if(*std::max_element(from.begin(),from.end())<-80){hint=silent;return;}
+        reference=from;refOn=true;refSource=0;hint=done;
+    }
+    void referenceMenu(Point<int> screen){
+        PopupMenu m;
+        m.addItem(1,"Capture input");m.addItem(2,"Capture sidechain",dev.sideActive);
+        m.addItem(3,"Live sidechain",true,refOn&&refSource==1);m.addItem(4,"From WAV file...");
+        m.addSeparator();m.addItem(5,"Off",true,!refOn);
+        popup(m,screen,[this](int id){
+            if(id==1)hold(levels,"Reference spectrum held","Feed audio through the EQ to capture a reference");
+            if(id==2)hold(sideLevels,"Sidechain spectrum held","No audio on the sidechain input");
+            if(id==3){refOn=true;refSource=1;hint="Reference follows the sidechain input";}
+            if(id==4)file(0);
+            if(id==5){refOn=false;refSource=0;hint={};}
+            repaint();
+        });
+    }
+    // Average power spectrum of the first 60 seconds, in the analyzer's own scale.
+    void referenceFrom(File f){
+        AudioFormatManager manager;manager.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> r(manager.createReaderFor(f));
+        if(!r||r->lengthInSamples<N||r->numChannels<1||r->sampleRate<8000||r->sampleRate>384000){hint="Unsupported WAV";return;}
+        const double rate=dev.rate.load(),perBin=rate/N;
+        std::vector<double> sum(N/2,0.);int frames=0;
+        const int64 last=std::min<int64>(r->lengthInSamples,int64(60*r->sampleRate))-N;
+        AudioBuffer<float> block(int(r->numChannels),N);
+        for(int64 at=0;at<=last;at+=N){
+            if(!r->read(&block,0,N,at,true,true))break;
+            for(int j=0;j<N;j++){float v=0;for(int c=0;c<block.getNumChannels();c++)v+=block.getSample(c,j);scratch[size_t(j)]=v/float(block.getNumChannels());}
+            window.multiplyWithWindowingTable(scratch.data(),N);fft.performFrequencyOnlyForwardTransform(scratch.data(),true);
+            for(int j=0;j<N/2;j++)sum[size_t(j)]+=std::pow(2.*scratch[size_t(j)]/N,2.);
+            ++frames;
+        }
+        if(!frames){hint="Unsupported WAV";return;}
+        std::array<float,N/2> held{};
+        for(int j=0;j<N/2;j++){ // the file's bins, read at this session's bin frequencies
+            const double x=j*perBin*N/r->sampleRate;const int i=int(x);
+            const double p=i+1<N/2?sum[size_t(i)]+(sum[size_t(i+1)]-sum[size_t(i)])*(x-i):0.;
+            held[size_t(j)]=Decibels::gainToDecibels(float(std::sqrt(p/frames)),-110.f);
+        }
+        hold(held,"Reference from "+f.getFileName(),"That file is silent");
+    }
+    float hz(float frac)const{return viewLo*std::pow(viewHi/viewLo,frac);}
+    float norm(float freq)const{return std::log(freq/viewLo)/std::log(viewHi/viewLo);}
     float xAt(float freq)const{return plot.getX()+14+norm(freq)*(plot.getWidth()-28);}
-    float yAt(float db)const{return plot.getCentreY()-db*(dev.id==0?4.65f:2.8f);}
+    float dbPixels()const{return (dev.id==0?4.65f:2.8f)*viewZoom;}
+    float yAt(float db)const{return plot.getCentreY()-(db-viewDb)*dbPixels();}
     float fracAt(int x)const{return jlimit(0.f,1.f,(x-plot.getX()-14)/float(plot.getWidth()-28));}
-    float dbAt(int y)const{return (plot.getCentreY()-y)/(dev.id==0?4.65f:2.8f);}
+    float dbAt(int y)const{return viewDb+(plot.getCentreY()-y)/dbPixels();}
+    // The frequency labels (bottom) and gain labels (right) are the axes: drag to pan,
+    // scroll to zoom at the pointer, double-click to reset. Middle-drag pans both.
+    int axisAt(Point<int> p)const{
+        if(!isEQ()||!plot.contains(p))return 0;
+        if(p.y>=plot.getBottom()-20)return 1;
+        return p.x>=plot.getRight()-32&&handleAt(p)<0?2:0;
+    }
+    void showRange(float lo,float span){ // span = hi/lo, kept inside 20 Hz-20 kHz
+        span=jlimit(4.f,1000.f,span);lo=jlimit(20.f,20000.f/span,lo);viewLo=lo;viewHi=lo*span;
+    }
+    void dragAxis(Point<int> p){
+        if(axisDrag&1)showRange(axisStart[0]*std::pow(axisStart[1]/axisStart[0],-float(p.x-downAt.x)/float(plot.getWidth()-28)),axisStart[1]/axisStart[0]);
+        if(axisDrag&2)viewDb=jlimit(-30.f,30.f,axisStart[2]+float(p.y-downAt.y)/dbPixels());
+        repaint();
+    }
+    void zoomAxis(int axis,Point<int> p,float amount){
+        if(axis==1){
+            float at=fracAt(p.x),f=hz(at),span=jlimit(4.f,1000.f,std::pow(viewHi/viewLo,std::exp2(-amount)));
+            showRange(f/std::pow(span,at),span);
+        }else{
+            float d=dbAt(p.y);viewZoom=jlimit(.5f,8.f,viewZoom*std::exp2(amount));
+            viewDb=jlimit(-30.f,30.f,d-(plot.getCentreY()-p.y)/dbPixels());
+        }
+        repaint();
+    }
     // Analyzer level at frequency f, linearly interpolated between FFT bins so the
     // low end (few bins per pixel column) draws as a curve, not a staircase.
+    // In a bar mode every frequency in a band shows the band's highest bin.
     float spectrumAt(const std::array<float,N/2>& a,float f)const{
-        float x=jlimit(1.f,float(N/2-2),f*N/float(dev.rate.load()));
+        const float perHz=N/float(dev.rate.load());
+        if(analyzerMode>0){
+            const float k=analyzerMode==1?3.f:1.f;
+            const float centre=1000.f*std::exp2(std::round(std::log2(f/1000.f)*k)/k);
+            const int lo=int(std::ceil(centre*std::exp2(-.5f/k)*perHz)),hi=int(std::floor(centre*std::exp2(.5f/k)*perHz));
+            if(lo>=1&&hi>=lo&&lo<N/2)return *std::max_element(a.begin()+lo,a.begin()+jmin(hi,N/2-1)+1);
+            f=centre;
+        }
+        float x=jlimit(1.f,float(N/2-2),f*perHz);
         int i=int(x);float t=x-float(i);
         return a[size_t(i)]+(a[size_t(i+1)]-a[size_t(i)])*t;
     }
+    bool analyzerShown()const{return isEQ()||dev.id==2||spectrum;}
+    void analyzerMenu(Point<int> screen){
+        PopupMenu menu;
+        menu.addSectionHeader("Analyzer");
+        menu.addItem(1,"Exact",true,analyzerMode==0);menu.addItem(2,"1/3 octave bars",true,analyzerMode==1);
+        menu.addItem(3,"Octave bars",true,analyzerMode==2);
+        menu.addSectionHeader("Falloff");
+        menu.addItem(4,"Slow",true,falloff<1);menu.addItem(5,"Medium",true,falloff>=1&&falloff<3);menu.addItem(6,"Fast",true,falloff>=3);
+        popup(menu,screen,[this](int id){
+            if(id>=1&&id<=3)analyzerMode=id-1;
+            if(id>=4&&id<=6)falloff=id==4?.6f:id==5?1.6f:5.f;
+            repaint();
+        });
+    }
     int bin(float f)const{return jlimit(1,N/2-1,int(.5+f*N/dev.rate.load()));}
+    void matchMenu(Point<int> screen){
+        PopupMenu m;m.addItem(1,"Match now");
+        m.addSectionHeader("Amount");for(int i=0;i<4;i++)m.addItem(2+i,S(25*(i+1))+" %",true,matchAmount==25*(i+1));
+        m.addSectionHeader("Detail");const char* detail[]={"Broad","Medium","Every band"};
+        for(int i=0;i<3;i++)m.addItem(6+i,detail[i],true,matchDetail==i);
+        m.addSeparator();m.addItem(9,"Invert",true,matchInvert);
+        popup(m,screen,[this](int id){
+            if(id==1){match();repaint();return;}
+            if(id>=2&&id<=5)matchAmount=25*(id-1);
+            if(id>=6&&id<=8)matchDetail=id-6;
+            if(id==9)matchInvert=!matchInvert;
+            if(id>0)hint="Match: "+S(matchAmount)+" %, "+(matchDetail==0?"broad":matchDetail==1?"medium":"every band")+(matchInvert?", inverted":"");
+        });
+    }
     void match(){
         if(!refOn||*std::max_element(levels.begin(),levels.end())<-80){hint="Capture a reference, then play the target audio";return;}
-        remember();double sum=0;int count=0;float diff[31]{};
+        // The analyzer shows the output, which already contains the current curve. Take that
+        // curve out of every bin, so the result is measured from the input and a second Match
+        // changes nothing. Levels are averaged over a sixth of an octave: one bin of a
+        // noise-like signal varies by several dB.
+        const float depth=e.p(3)*.01f;
+        if(std::abs(depth)<.01f){hint="Raise Depth before matching";return;}
+        remember();double sum=0;int count=0;float diff[31]{};bool valid[31]{};
+        auto& eq=static_cast<Equalizer&>(e);double rate=dev.rate.load();
+        const double binHz=rate/N;if(eq.use2x(rate))rate*=2;
+        const auto chain=eq.design(e.p(0)?which:0,rate);
         for(int i=0;i<31;i++){
-            int j=bin(centres[i]);
-            if(levels[j]>-80&&reference[j]>-80){diff[i]=reference[j]-levels[j];sum+=diff[i];++count;}
+            const int lo=std::max(1,int(std::ceil(centres[i]*.944/binHz))),hi=std::min(N/2-1,int(std::floor(centres[i]*1.059/binHz)));
+            const int from=lo<=hi?lo:bin(centres[i]),to=lo<=hi?hi:from;
+            double want=0,have=0;
+            for(int j=from;j<=to;j++){want+=std::pow(10.,reference[j]*.1);have+=std::pow(10.,(levels[j]-chain.db(j*binHz,rate))*.1);}
+            want=10*std::log10(want/(to-from+1)+1e-30);have=10*std::log10(have/(to-from+1)+1e-30);
+            valid[i]=want>-80&&have>-80;
+            if(valid[i]){diff[i]=float(want-have);sum+=diff[i];++count;}
         }
-        for(int i=0;i<31;i++){
-            int j=bin(centres[i]);
-            if(levels[j]>-80&&reference[j]>-80)set(4+(e.p(0)?31*which:0)+i,float(std::clamp(diff[i]-sum/std::max(1,count),-12.,12.)));
+        const float mean=float(sum/std::max(1,count)),width=matchDetail==0?3.f:1.2f;
+        for(int i=0;i<31;i++)if(valid[i]){
+            float v=0,w=0;
+            for(int k=0;k<31;k++)if(valid[k]){
+                float a=matchDetail==2?(k==i?1.f:0.f):std::exp(-.5f*(k-i)*(k-i)/(width*width));
+                v+=a*(diff[k]-mean);w+=a;
+            }
+            v=v/w*matchAmount*.01f*(matchInvert?-1.f:1.f);
+            set(gainControl(i),std::clamp(v/depth,-12.f,12.f));
         }
         hint="Matched active bands to held reference within 12 dB";
     }
+    // Vertex: type of the next filter added on the 0 dB line.
+    void addMenu(Point<int> screen){
+        auto& shapes=e.controls[Equalizer::base(0)].options;PopupMenu m;
+        m.addItem(100,"By position",true,addShape==0);
+        for(int i=1;i<shapes.size();i++)m.addItem(i,shapes[i],true,addShape==i);
+        popup(m,screen,[this](int id){
+            if(id<=0)return;
+            addShape=id==100?0:id;
+            tool->setButtonText("Add: "+(addShape?e.controls[Equalizer::base(0)].options[addShape]:S("By position")));
+        });
+    }
+    static int shapeFor(float f){return f<40?5:f<150?2:f>12000?6:f>5000?3:1;}
+    // Relay: chips between the lane columns toggle series / parallel.
+    Rectangle<int> linkChip(int n)const{return {plot.getX()+109+100*n,plot.getY()+149,22,15};}
+    int linkAt(Point<int> p)const{
+        if(dev.id==9&&!spectrum)for(int n=0;n<6;n++)if(linkChip(n).expanded(3).contains(p))return n;
+        return -1;
+    }
+    void paintLinks(Graphics& g){
+        auto& r=static_cast<const Rack&>(e);
+        for(int n=0;n<6;n++){
+            auto c=linkChip(n).toFloat();bool par=e.p(r.lanes[n].link)>.5f;
+            g.setColour(par?accent:tile);g.fillRoundedRectangle(c,4);
+            g.setColour(par?dark:muted);if(!par)g.drawRoundedRectangle(c.reduced(.5f),4,1);
+            float x=c.getCentreX(),y=c.getCentreY();
+            if(par){g.drawLine(x-5,y-2.5f,x+5,y-2.5f,1.6f);g.drawLine(x-5,y+2.5f,x+5,y+2.5f,1.6f);}
+            else g.drawLine(x-5,y,x+5,y,1.6f);
+        }
+    }
     void graph(Graphics& g){
         Graphics::ScopedSaveState save(g);g.reduceClipRegion(plot);g.setColour(dark);g.fillRect(plot);
+        if(keysOpen){paintKeys(g);return;}
         if(!isEQ()&&dev.id!=2&&!spectrum){
-            drawVisual(g,plot,dev.id,e,accent,dev.page);return;
+            if(paintModulator(g))return;
+            drawVisual(g,plot,dev.id,e,accent,dev.page);if(dev.id==9)paintLinks(g);
+            paintLaneStrip(g);return;
         }
         int bottom=plot.getBottom();
-        for(int f:{20,50,100,200,500,1000,2000,5000,10000,20000}){
+        const bool close=viewHi/viewLo<20;
+        for(int decade:{10,100,1000,10000})for(int m=1;m<10;m++){
+            int f=decade*m;
+            if((!close&&m!=1&&m!=2&&m!=5)||f<viewLo*.999f||f>viewHi*1.001f)continue;
             int x=int(xAt(float(f)));g.setColour(Colour(0xff242932));g.drawVerticalLine(x,float(plot.getY()),float(bottom-20));
             text(g,f<1000?S(f):S(f/1000)+"k",{x-15,bottom-19,30,17},11,muted,Justification::centred);
+        }
+        if(isEQ()){
+            int step=48;for(int v:{24,12,6,3,2,1})if(v*dbPixels()>=24)step=v;
+            for(int d=-60;d<=60;d+=step){
+                if(d%step)continue;
+                int y=int(yAt(float(d)));if(y<plot.getY()+8||y>bottom-28)continue;
+                g.setColour(Colour(0xff1c2128));g.drawHorizontalLine(y,float(plot.getX()),float(plot.getRight()-30));
+                text(g,d>0?"+"+S(d):S(d),{plot.getRight()-30,y-8,28,16},11,muted,Justification::centredRight);
+            }
         }
         auto line=[&](auto fn,Colour col,float width,bool fill){
             Path p;for(int j=0;j<=480;j++){
@@ -189,14 +434,14 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
                 if(!j)p.startNewSubPath(x,y);else p.lineTo(x,y);
             }
             g.setColour(col);g.strokePath(p,PathStrokeType(width));
-            if(fill){p.lineTo(xAt(20000),float(bottom-19));p.lineTo(xAt(20),float(bottom-19));p.closeSubPath();
+            if(fill){p.lineTo(xAt(hz(1)),float(bottom-19));p.lineTo(xAt(hz(0)),float(bottom-19));p.closeSubPath();
                 g.setGradientFill(ColourGradient(col.withAlpha(.24f),0,float(plot.getY()),col.withAlpha(.02f),0,float(bottom),false));g.fillPath(p);}
         };
         line([&](float f){return plot.getY()+12-spectrumAt(levels,f)*1.9f;},spectrum?accent:muted.withAlpha(.55f),1.3f,true);
         if(refOn)line([&](float f){return plot.getY()+12-spectrumAt(reference,f)*1.9f;},Colour(0xffe09b73),1,false);
         if(isEQ()){
             auto& eq=static_cast<Equalizer&>(e);double rate=dev.rate.load();if(eq.use2x(rate))rate*=2;
-            g.setColour(muted.withAlpha(.45f));g.drawHorizontalLine(plot.getCentreY(),float(plot.getX()),float(plot.getRight()));
+            g.setColour(muted.withAlpha(.45f));g.drawHorizontalLine(int(yAt(0)),float(plot.getX()),float(plot.getRight()-30));
             for(int c=int(e.p(0)>0);c>=0;c--){
                 auto chain=eq.design(c,rate);
                 line([&](float f){return yAt(float(chain.db(f,rate)));},c?Colour(0xffffbd70):accent,1.8f,false);
@@ -206,6 +451,7 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
                 if(dev.id==8&&!e.p(b))continue;
                 float x=xAt(dev.id==0?centres[j]:e.p(b+1)*std::exp2(e.p(3)/12.f));
                 float y=yAt(dev.id==0?e.p(4+31*(e.p(0)?which:0)+j):e.p(b+2));
+                if(x<plot.getX()||x>plot.getRight()||y<plot.getY()||y>bottom-20)continue; // outside the zoomed view
                 float r=dev.id==0?3.5f:6.f;
                 bool on=selected(j);
                 if(on)r+=1.5f;
@@ -229,6 +475,7 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         }
     }
     Rectangle<int> cell(int slot)const{
+        if(Rectangle<int> r;rackCell(slot,r))return r;
         int n=int(current.size());int cols=n<=6?n:(n+1)/2;
         int w=740/cols,h=n<=6?265:132;
         return Rectangle<int>(194+(slot%cols)*w,363+(slot/cols)*h,w-4,h-4);
@@ -256,8 +503,8 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
             g.setColour(hot?Colour(0xff2b333d):tile);g.fillRoundedRectangle(r.toFloat(),7);
             float a=-2.42f,b=2.42f,t=a+(b-a)*c.parameter->getValue();
             bool small=r.getHeight()<150;
-            text(g,c.label,r.withHeight(small?37:55),small?14.f:16.f,fg,Justification::centred,true);
-            if(c.options.isEmpty()){
+            text(g,dev.controlName(idx),r.withHeight(small?37:55),small?14.f:16.f,fg,Justification::centred,true);
+            if(items(idx).isEmpty()){
                 float radius=small?26.f:jmin(63.f,float(r.getWidth())*.31f);
                 float x=float(centre.x),y=float(centre.y)+3;
                 auto arc=[&](float start,float end,Colour colour){
@@ -276,6 +523,7 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
                 g.setColour(muted);g.drawLine(centre.x-4.f,float(y),float(centre.x),y+4.f,1.5f);g.drawLine(float(centre.x),y+4.f,centre.x+4.f,float(y),1.5f);
             }
         }
+        paintRack(g);
         for(int k=0;k<4;k++){
             int x=956+(k%2)*17,y=k<2?137:416;
             float db=Decibels::gainToDecibels(dev.meter[k].load(),-60.f);
@@ -285,12 +533,13 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         }
         g.setColour(Colour(0xff282f38));g.fillRect(16,649,984,1);
         S footer="Drag vertically    /    Shift for fine control    /    Double-click to reset";
-        if(dev.id==0)footer=sculpt?"Drag to paint bands    /    Scroll for brush size    /    Capture then Match"
+        if(dev.id==0)footer=sculpt?"Drag to paint bands    /    Scroll for brush size    /    Capture then Match":pencil?"Draw the curve    /    Drag or scroll the axis labels to pan and zoom"
             :"Drag a band or a selection    /    Shift for fine    /    Delete resets    /    Capture then Match";
         if(dev.id==8)footer="Click the 0 dB line to add    /    Shift fine    /    Alt Q    /    Ctrl slope    /    Scroll Q    /    Delete removes";
         if(hint.isNotEmpty())footer=hint;
-        if(hover>=0)footer=e.controls[hover].group+"    /    "+e.controls[hover].label+"     "+display(hover);
-        text(g,footer,{20,651,705,36},14,muted);
+        if(hover>=0)footer=e.controls[hover].group+"    /    "+dev.controlName(hover)+"     "+display(hover);
+        text(g,footer,{20,651,dev.id==6?660:705,36},14,muted);
+        if(dev.id==6)paintKeysIcon(g);
         text(g,S(dev.rate.load()/1000,1)+" kHz     /     "+S(dev.getLatencySamples())+" samples",{728,651,263,36},13,muted,Justification::centredRight);
     }
     int find(Point<int> pos)const{
@@ -306,8 +555,9 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     void finish(){
         if(drag>=0)e.controls[drag].parameter->endChangeGesture();
         if(splitDrag>=0)e.controls[static_cast<const Rack&>(e).crossover[splitDrag]].parameter->endChangeGesture();
-        splitDrag=-1;
-        drag=-1;band=-1;grabbing=false;
+        splitDrag=-1;envDrag=-1;
+        if(keyHeld>=0)pressKey(-1,{});
+        drag=-1;band=-1;grabbing=false;axisDrag=0;
         if(rubbing){rubbing=false;hint=sel.empty()?S():S(int(sel.size()))+" selected    /    drag to move, Delete to "+(dev.id==8?"remove":"reset");repaint();}
     }
     void mouseMove(const MouseEvent& ev)override{
@@ -337,7 +587,9 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     int handleAt(Point<int> p)const{
         int found=-1;float best=dev.id==0?14.f:18.f;
         for(int j=0;j<bandCount();j++)if(bandShown(j)){
-            float d=handle(j).getDistanceFrom(p.toFloat());
+            auto h=handle(j);
+            if(!plot.withTrimmedBottom(20).toFloat().contains(h))continue;
+            float d=h.getDistanceFrom(p.toFloat());
             if(d<best){best=d;found=j;}
         }
         return found;
@@ -356,7 +608,7 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     void dragGroup(const MouseEvent& ev){
         float fine=ev.mods.isShiftDown()?.1f:1.f;
         float ddb=(dbAt(ev.y)-dbAt(downAt.y))*fine;
-        float octaves=float(ev.x-downAt.x)/float(plot.getWidth()-28)*3*std::log2(10.f)*fine;
+        float octaves=float(ev.x-downAt.x)/float(plot.getWidth()-28)*std::log2(viewHi/viewLo)*fine;
         for(size_t i=0;i<sel.size()&&i<grab.size();i++){
             auto& g0=grab[i];int j=sel[i];
             if(dev.id==0){set(gainControl(j),g0[1]+ddb);continue;}
@@ -374,8 +626,16 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
             if(setQ)set(b+3,q);
         }
     }
+    float bandAt(int x)const{return 10.f*std::log10(hz(fracAt(x))/20.f);} // fractional Contour band
+    void drawPencil(Point<int> p){
+        float a=bandAt(penAt.x),b=bandAt(p.x),da=dbAt(penAt.y),db=dbAt(p.y);
+        int last=jlimit(0,30,int(std::lround(b)));
+        for(int j=int(std::ceil(std::min(a,b)));j<=int(std::floor(std::max(a,b)));j++)
+            if(j>=0&&j<31&&std::abs(b-a)>1e-4f)set(gainControl(j),da+(db-da)*(j-a)/(b-a));
+        set(gainControl(last),db);penAt=p;
+    }
     void paintBrush(const MouseEvent& ev){
-        float mid=fracAt(ev.x)*30.f,target=dbAt(ev.y);
+        float mid=bandAt(ev.x),target=dbAt(ev.y);
         int from=jmax(0,int(std::ceil(mid-3*brush))),to=jmin(30,int(std::floor(mid+3*brush)));
         for(int j=from;j<=to;j++){
             float w=std::exp(-.5f*(j-mid)*(j-mid)/(brush*brush));
@@ -402,11 +662,12 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     void graphDown(const MouseEvent& ev){
         downAt=ev.getPosition();deleteStage=0;
         if(dev.id==0&&sculpt){remember();band=0;paintBrush(ev);return;}
+        if(dev.id==0&&pencil){remember();band=0;penAt=downAt;drawPencil(downAt);return;}
         int h=handleAt(ev.getPosition());
         if(h<0&&dev.id==8&&std::abs(ev.y-yAt(0))<=12.f){
             for(int i=0;i<Equalizer::bands;i++)if(!e.p(Equalizer::base(i))){
                 remember();h=i;int b=Equalizer::base(i);
-                set(b,1);set(b+1,hz(fracAt(ev.x))/std::exp2(e.p(3)/12.f));set(b+5,e.p(0)?float(which+1):0.f);break;
+                set(b,float(addShape?addShape:shapeFor(hz(fracAt(ev.x)))));set(b+1,hz(fracAt(ev.x))/std::exp2(e.p(3)/12.f));set(b+5,e.p(0)?float(which+1):0.f);break;
             }
             if(h<0){hint="All bands in use";return;}
             sel={h};
@@ -458,11 +719,17 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
     void controlMenu(int k,Point<int> screen){
         auto& c=e.controls[k];
         PopupMenu menu;
-        menu.addSectionHeader(c.label+"  "+display(k));
+        menu.addSectionHeader(dev.controlName(k)+"  "+display(k));
         menu.addItem(1,"Enter value...");
         menu.addItem(2,"Reset to default");
+        if(dev.macro(k))menu.addItem(3,"Rename...");
+        appendModulationMenu(menu,k);
+        appendMappingMenu(menu,k);
         popup(menu,screen,[this,k](int id){
+            if(handleMappingMenu(k,id))return;
+            if(handleModulationMenu(k,id))return;
             if(id==1)beginEntry(k);
+            if(id==3)beginName(k);
             if(id==2){remember();set(k,e.controls[k].initial);}
         });
     }
@@ -483,22 +750,132 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         entry->onFocusLost=[this]{closeEntry();};
         addAndMakeVisible(*entry);entry->grabKeyboardFocus();
     }
+    // Macro names: click the label, type, Return. An empty name restores "Macro n".
+    void beginName(int k){
+        beginEntry(k);
+        if(!entry)return;
+        nameFor=k;
+        for(int i=0;i<int(current.size());i++)if(current[size_t(i)]==k){auto r=cell(i);entry->setBounds(r.withHeight(r.getHeight()<150?33:48).reduced(8,4));}
+        entry->setInputRestrictions(32);entry->setText(dev.controlName(k),false);entry->selectAll();
+    }
+    // Orbit: drag the envelope points. Geometry matches the envelope drawing in
+    // VisualOrbit.h: attack peak, end of decay, start of release.
+    int envControl(int set,const char* part)const{
+        const S label=(set?"Mod ":"Amp ")+S(part);
+        for(size_t k=0;k<e.controls.size();k++)if(e.controls[k].group=="Envelopes"&&e.controls[k].label==label)return int(k);
+        return -1;
+    }
+    std::array<float,4> envValues(int set)const{
+        std::array<float,4> v{};int i=0;
+        for(auto* part:{"attack","decay","sustain","release"}){const int k=envControl(set,part);v[size_t(i++)]=k<0?0.f:e.p(k);}
+        return v;
+    }
+    float envPixels(const std::array<float,4>& v)const{return 338.f/(v[0]+(v[2]>=1?0.f:v[1])+v[3]+250.f);}
+    Point<float> envPoint(int set,int i)const{
+        const auto v=envValues(set);const float k=envPixels(v),left=float(plot.getX()+(set||pages[dev.page]=="Voice"?384:18));
+        const float d=v[2]>=1?0.f:v[1],level=float(plot.getY())+161-120*v[2];
+        return i==0?Point<float>(left+v[0]*k,float(plot.getY()+41)):i==1?Point<float>(left+(v[0]+d)*k,level):Point<float>(left+338-v[3]*k,level);
+    }
+    bool envDown(const MouseEvent& ev){
+        if(dev.id!=6||spectrum||keysOpen||ev.mods.isPopupMenu()||envControl(0,"attack")<0)return false;
+        const bool both=pages[dev.page]=="Envelopes";
+        if(!both&&pages[dev.page]!="Voice")return false;
+        float best=11;
+        for(int s=0;s<(both?2:1);s++)for(int i=0;i<3;i++){
+            const float d=envPoint(s,i).getDistanceFrom(ev.position);
+            if(d<best){best=d;envDrag=i;envSet=s;}
+        }
+        if(envDrag<0)return false;
+        remember();downAt=ev.getPosition();envStart=envValues(envSet);envScale=envPixels(envStart);return true;
+    }
+    void envMove(const MouseEvent& ev){
+        const float fine=ev.mods.isShiftDown()?.1f:1.f;
+        const float ms=float(ev.x-downAt.x)*fine/envScale,level=-float(ev.y-downAt.y)*fine/120.f;
+        // At full sustain the attack and decay points sit on top of each other: then
+        // the one handle sets attack sideways and sustain downwards.
+        const bool merged=envStart[2]>=1;
+        if(envDrag==0||(envDrag==1&&merged))set(envControl(envSet,"attack"),envStart[0]+ms);
+        if(envDrag==1&&!merged)set(envControl(envSet,"decay"),envStart[1]+ms);
+        if(envDrag==2)set(envControl(envSet,"release"),envStart[3]-ms);
+        if(envDrag>0||merged)set(envControl(envSet,"sustain"),envStart[2]+level);
+        const auto v=envValues(envSet);
+        hint="A "+display(envControl(envSet,"attack"))+"    /    D "+display(envControl(envSet,"decay"))+"    /    S "+S(v[2]*100,0)+" %    /    R "+display(envControl(envSet,"release"));
+        repaint();
+    }
+    // Orbit: five-octave keyboard, opened from the icon in the status bar. Lower on a
+    // key is louder; drag to slide between keys; scroll to shift by an octave.
+    static constexpr int keyWidth=21;
+    Rectangle<int> keysIcon()const{return {692,658,30,20};}
+    static bool black(int note){const int n=note%12;return n==1||n==3||n==6||n==8||n==10;}
+    Rectangle<int> keyArea(int note)const{
+        int x=plot.getX()+2;for(int n=keysLow;n<note;n++)if(!black(n))x+=keyWidth;
+        return black(note)?Rectangle<int>(x-6,plot.getY()+26,12,104):Rectangle<int>(x,plot.getY()+26,keyWidth-1,plot.getHeight()-30);
+    }
+    int keyAt(Point<int> p)const{
+        for(int pass=1;pass>=0;pass--)for(int n=keysLow;n<keysLow+60;n++)if(black(n)==(pass==1)&&keyArea(n).contains(p))return n;
+        return -1;
+    }
+    void pressKey(int note,Point<int> p){
+        if(note==keyHeld)return;
+        if(keyHeld>=0)dev.keys.noteOff(1,keyHeld,0.f);
+        keyHeld=note;
+        if(note>=0){auto r=keyArea(note);dev.keys.noteOn(1,note,jlimit(.1f,1.f,float(p.y-r.getY())/float(r.getHeight())));}
+        repaint();
+    }
+    static S noteName(int n){static const char* names12[]={"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};return names12[n%12]+S(n/12-1);}
+    void paintKeys(Graphics& g){
+        text(g,"KEYBOARD   /   "+noteName(keysLow)+" - "+noteName(keysLow+59),{plot.getX()+12,plot.getY()+3,300,20},13,fg,Justification::centredLeft,true);
+        text(g,"Scroll shifts octaves",{plot.getRight()-260,plot.getY()+3,248,20},12,muted,Justification::centredRight);
+        for(int pass=0;pass<2;pass++)for(int n=keysLow;n<keysLow+60;n++)if(black(n)==(pass==1)){
+            auto r=keyArea(n);const bool on=dev.keys.isNoteOnForChannels(0xffff,n);
+            g.setColour(on?accent:pass?dark:Colour(0xffd5dbe2));g.fillRoundedRectangle(r.toFloat(),3);
+            if(pass){g.setColour(on?accent:Colour(0xff3d4650));g.drawRoundedRectangle(r.toFloat().reduced(.5f),3,1);}
+            else if(n%12==0)text(g,noteName(n),r.removeFromBottom(18),11,dark,Justification::centred);
+        }
+    }
+    void paintKeysIcon(Graphics& g){
+        auto r=keysIcon();g.setColour(keysOpen?accent:muted);g.drawRoundedRectangle(r.toFloat().reduced(.5f),3,1.2f);
+        for(int i=1;i<4;i++){const int x=r.getX()+i*r.getWidth()/4;g.drawVerticalLine(x,float(r.getY()+11),float(r.getBottom()-1));g.fillRect(x-2,r.getY()+1,5,10);}
+    }
+    bool keysDown(const MouseEvent& ev){
+        if(dev.id!=6)return false;
+        if(keysIcon().expanded(3).contains(ev.getPosition())){keysOpen=!keysOpen;hint={};repaint();return true;}
+        if(!keysOpen||!plot.contains(ev.getPosition()))return false;
+        pressKey(keyAt(ev.getPosition()),ev.getPosition());return true;
+    }
     // Parse with the parameter's own text-to-value, so typed text and display agree.
     void commitEntry(){
         if(!entry||entryFor<0)return;
-        auto* p=e.controls[entryFor].parameter;
+        auto& c=e.controls[entryFor];auto* p=c.parameter;
         auto text=entry->getText().trim();
-        if(text.isNotEmpty()){remember();p->beginChangeGesture();p->setValueNotifyingHost(jlimit(0.f,1.f,p->getValueForText(text)));p->endChangeGesture();}
+        if(nameFor==entryFor){
+            if(text!=dev.controlName(nameFor)){remember();dev.renameMacro(nameFor,text==c.label?S():text);}
+            closeEntry();return;
+        }
+        if(text.isNotEmpty()&&text!=display(entryFor)){
+            double n=-1;
+            if(auto& list=picks[size_t(entryFor)];list.size()){
+                int i=list.indexOf(text,true);
+                for(int j=0;i<0&&j<list.size();j++)if(list[j].startsWithIgnoreCase(text))i=j;
+                if(i>=0)n=double(i)/(list.size()-1);
+            }else if(c.normText&&!c.fromText)n=pwtext::invert(c.normText,text);
+            else if(text.containsAnyOf("0123456789")||text.startsWith("<")||c.options.contains(text,true)||c.boolean)
+                n=double(p->getValueForText(text));
+            if(n<0)hint="Could not read \""+text+"\"";
+            else{remember();p->beginChangeGesture();p->setValueNotifyingHost(jlimit(0.f,1.f,float(n)));p->endChangeGesture();}
+        }
         closeEntry();
     }
     void closeEntry(){
         if(!entry)return;
-        auto old=std::move(entry);entryFor=-1;
+        auto old=std::move(entry);entryFor=nameFor=-1;
         old->onFocusLost=nullptr;removeChildComponent(old.get());
         MessageManager::callAsync([o=std::shared_ptr<TextEditor>(old.release())]{});
         repaint();
     }
     bool keyPressed(const KeyPress& key)override{
+        if(modKey(key))return true;
+        if(presetKey(key))return true;
         auto mods=key.getModifiers();
         auto code=CharacterFunctions::toUpperCase(juce_wchar(key.getKeyCode()));
         if(mods.isCommandDown()&&!mods.isShiftDown()&&code=='Z'){travel(back,forward);hint="Undo";repaint();return true;}
@@ -513,27 +890,41 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         return false;
     }
     void mouseDown(const MouseEvent& ev)override{
-        finish();closeEntry();grabKeyboardFocus();int k=find(ev.getPosition());
+        finish();closeEntry();grabKeyboardFocus();if(rackDown(ev)||keysDown(ev)||envDown(ev))return;
+        int k=find(ev.getPosition());
+        if(k>=0&&dev.macro(k)&&!ev.mods.isPopupMenu())for(int i=0;i<int(current.size());i++)
+            if(current[size_t(i)]==k&&ev.y<cell(i).getY()+(cell(i).getHeight()<150?34:50)){beginName(k);return;}
         if(k>=0&&ev.mods.isPopupMenu()){controlMenu(k,ev.getScreenPosition());return;}
         if(k>=0){
             auto& c=e.controls[k];
-            if(c.options.size()){
+            if(auto& list=items(k);list.size()){
                 PopupMenu menu;
-                for(int j=0;j<c.options.size();j++)menu.addItem(j+1,c.options[j],true,j==int(e.p(k)));
-                popup(menu,ev.getScreenPosition(),[this,k](int id){if(id>0){remember();set(k,float(id-1));}});
+                for(int j=0;j<list.size();j++)menu.addItem(j+1,list[j],true,j==itemIndex(k));
+                popup(menu,ev.getScreenPosition(),[this,k](int id){if(id>0){remember();setItem(k,id-1);}});
             }else{remember();drag=k;startVal=c.parameter->getValue();c.parameter->beginChangeGesture();}
         }else if(plot.contains(ev.getPosition())&&canDragSplits()&&!ev.mods.isPopupMenu()&&nearestSplit(ev.x)>=0){
             remember();splitDrag=nearestSplit(ev.x);
             e.controls[static_cast<const Rack&>(e).crossover[splitDrag]].parameter->beginChangeGesture();
             dragSplit(ev.x);
+        }else if(linkAt(ev.getPosition())>=0&&!ev.mods.isPopupMenu()){
+            int link=static_cast<const Rack&>(e).lanes[linkAt(ev.getPosition())].link;
+            remember();set(link,e.p(link)>.5f?0.f:1.f);repaint();
+        }else if((axisAt(ev.getPosition())&&!ev.mods.isPopupMenu())||(isEQ()&&plot.contains(ev.getPosition())&&ev.mods.isMiddleButtonDown())){
+            axisDrag=ev.mods.isMiddleButtonDown()?3:axisAt(ev.getPosition());downAt=ev.getPosition();axisStart={viewLo,viewHi,viewDb};
         }else if(plot.contains(ev.getPosition())&&isEQ()&&ev.mods.isPopupMenu()&&dev.id==8){
             int j=handleAt(ev.getPosition());
             if(j>=0){remember();set(Equalizer::base(j),0);sel.clear();}
-        }else if(plot.contains(ev.getPosition())&&isEQ()&&!ev.mods.isPopupMenu())graphDown(ev);
+            else analyzerMenu(ev.getScreenPosition());
+        }else if(plot.contains(ev.getPosition())&&ev.mods.isPopupMenu()&&analyzerShown())analyzerMenu(ev.getScreenPosition());
+        else if(plot.contains(ev.getPosition())&&isEQ()&&!ev.mods.isPopupMenu())graphDown(ev);
         else if(plot.contains(ev.getPosition())&&dev.id==2){remember();band=0;mouseDrag(ev);}
     }
     void mouseDrag(const MouseEvent& ev)override{
+        if(rackDrag(ev))return;
+        if(envDrag>=0){envMove(ev);return;}
+        if(keyHeld>=0){pressKey(keyAt(ev.getPosition()),ev.getPosition());return;}
         if(splitDrag>=0){dragSplit(ev.x);return;}
+        if(axisDrag){dragAxis(ev.getPosition());return;}
         if(drag>=0){
             auto* p=e.controls[drag].parameter;
             p->setValueNotifyingHost(jlimit(0.f,1.f,startVal-ev.getDistanceFromDragStartY()/(ev.mods.isShiftDown()?2000.f:180.f)));
@@ -541,24 +932,52 @@ struct Panel final : AudioProcessorEditor, Timer, ListBoxModel, FileDragAndDropT
         else if(band>=0){
             if(dev.id==2)set(1,hz(fracAt(ev.x)));
             else if(dev.id==0&&sculpt)paintBrush(ev);
+            else if(dev.id==0&&pencil)drawPencil(ev.getPosition());
         }
     }
-    void mouseUp(const MouseEvent&)override{finish();}
+    void mouseUp(const MouseEvent& ev)override{rackUp(ev);finish();}
     void mouseDoubleClick(const MouseEvent& ev)override{
+        if(modDouble(ev))return;
         int k=find(ev.getPosition());
         if(k>=0){remember();set(k,e.controls[k].initial);}
+        else if(int axis=axisAt(ev.getPosition())){
+            if(axis==1){viewLo=20;viewHi=20000;}else{viewDb=0;viewZoom=1;}
+            repaint();
+        }
     }
     void mouseWheelMove(const MouseEvent& ev,const MouseWheelDetails& wheel)override{
+        if(keysOpen&&plot.contains(ev.getPosition())){pressKey(-1,{});keysLow=jlimit(0,60,keysLow+(wheel.deltaY>0?12:-12));repaint();return;}
         int k=find(ev.getPosition());
+        if(int axis=axisAt(ev.getPosition())){zoomAxis(axis,ev.getPosition(),wheel.deltaY);return;}
         if(plot.contains(ev.getPosition())&&dev.id==0&&sculpt){
             brush=jlimit(.5f,8.f,brush*std::exp2(wheel.deltaY));hint="Brush size "+S(brush,1)+" bands";repaint();return;
         }
         if(plot.contains(ev.getPosition())&&dev.id==8){int i=nearest(ev.x,ev.y);if(i>=0)k=Equalizer::base(i)+3;}
         if(k>=0){
             remember();auto& c=e.controls[k];auto* p=c.parameter;
-            if(c.options.size()||c.step==1)set(k,e.p(k)+(wheel.deltaY>0?1.f:-1.f));
+            if(items(k).size())setItem(k,itemIndex(k)+(wheel.deltaY>0?1:-1));
+            else if(c.step==1)set(k,e.p(k)+(wheel.deltaY>0?1.f:-1.f));
             else set(k,p->convertFrom0to1(jlimit(0.f,1.f,p->getValue()+wheel.deltaY*(ev.mods.isShiftDown()?.01f:.15f))));
         }
     }
 };
-AudioProcessorEditor* Processor::createEditor(){return new Panel(*this);}
+// Host window: the panel is drawn at its design size and scaled to fit, with a fixed
+// aspect ratio. The size is kept in the host session (not in undo steps or patches).
+struct Window final : AudioProcessorEditor {
+    Processor& dev;
+    Panel panel;
+    explicit Window(Processor& p):AudioProcessorEditor(p),dev(p),panel(p){
+        addAndMakeVisible(panel);
+        const float k=dev.uiScale.load();   // read first: setting the limits resizes the window
+        setResizable(true,true);
+        setResizeLimits(610,414,2540,1725);
+        if(auto* limit=getConstrainer())limit->setFixedAspectRatio(1016./690.);
+        setSize(int(std::lround(1016*k)),int(std::lround(690*k)));
+    }
+    void resized()override{
+        float k=float(getWidth())/1016.f;
+        panel.setTransform(AffineTransform::scale(k));
+        dev.uiScale=k;
+    }
+};
+AudioProcessorEditor* Processor::createEditor(){return new Window(*this);}

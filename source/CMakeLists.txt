@@ -15,10 +15,36 @@ endif()
 set_property(TARGET juce_audio_plugin_client PROPERTY INTERFACE_LINK_LIBRARIES "")
 target_include_directories(Core PUBLIC "${JUCE_DIR}/modules/juce_audio_processors_headless/format_types/VST3_SDK")
 target_compile_definitions(Core PUBLIC JUCE_MODULE_AVAILABLE_juce_audio_processors=1 JUCE_MODULE_AVAILABLE_juce_gui_basics=1)
+# The references name their event input "Event In" and title every MIDI controller
+# proxy parameter "MIDI", with no value text. JUCE fixes these inside its VST3 wrapper,
+# so build a copy of that one file with them changed. JUCE itself is not modified.
+set(wrapper "${JUCE_DIR}/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${wrapper}")
+file(READ "${wrapper}" text)
+macro(swap_text from to)
+  string(FIND "${text}" "${from}" at)
+  if(at LESS 0)
+    message(FATAL_ERROR "JUCE VST3 wrapper changed, not found: ${from}")
+  endif()
+  string(REPLACE "${from}" "${to}" text "${text}")
+endmacro()
+swap_text([[TRANS ("MIDI Input")]] [[String ("Event In")]])
+swap_text([[new Vst::Parameter (toString ("MIDI CC " + String (c) + "|" + String (i))]] [[new SilentParameter (toString (String ("MIDI"))]])
+swap_text([[for (int c = 0, p = 0; c < numMIDIChannels; ++c)]]
+  [[struct SilentParameter final : Vst::Parameter { using Vst::Parameter::Parameter; void toString (Vst::ParamValue, Vst::String128 out) const override { out[0] = 0; } };
+        for (int c = 0, p = 0; c < numMIDIChannels; ++c)]])
+set(patched "${CMAKE_CURRENT_BINARY_DIR}/PrismVST3Wrapper.cpp")
+file(GENERATE OUTPUT "${patched}" CONTENT "${text}")
+get_target_property(sources juce_audio_plugin_client_VST3 INTERFACE_SOURCES)
+string(REPLACE "${wrapper}" "${patched}" swapped "${sources}")
+if(swapped STREQUAL sources)
+  message(FATAL_ERROR "JUCE VST3 wrapper source not found in: ${sources}")
+endif()
+set_property(TARGET juce_audio_plugin_client_VST3 PROPERTY INTERFACE_SOURCES "${swapped}")
 function(device name code index synth)
   juce_add_plugin(${name} COMPANY_NAME "Prism Works" BUNDLE_ID "works.prism.${name}"
     PLUGIN_MANUFACTURER_CODE Prsw PLUGIN_CODE ${code} FORMATS VST3 IS_SYNTH ${synth}
-    NEEDS_MIDI_INPUT ${synth} PRODUCT_NAME "PW ${name}" COPY_PLUGIN_AFTER_BUILD FALSE)
+    NEEDS_MIDI_INPUT TRUE VST_NUM_MIDI_INS 1 PRODUCT_NAME "PW ${name}" COPY_PLUGIN_AFTER_BUILD FALSE)
   target_sources(${name} PRIVATE Entry.cpp)
   target_compile_definitions(${name} PRIVATE DEVICE_INDEX=${index})
   target_link_libraries(${name} PUBLIC Core)

@@ -285,6 +285,27 @@ struct Rack final : Engine
         }
     };
 
+    // Control motion, measured on both references: the normalised value moves
+    // linearly across one whole host block, sampled at the ends of ceil(N/64)
+    // (nearly) equal segments; the resulting coefficients are interpolated linearly inside
+    // each segment. After prepare() the first segment starts at its end value.
+    struct Motion
+    {
+        float from=0, to=0;
+        bool known=false;
+        void block(float target) { from=known?to:target; to=target; known=true; }
+        float at(int j,int n) const { return from==to || j>=n ? to : float(double(from)+(double(to)-double(from))*j/n); }
+        bool moving() const { return from!=to; }
+    };
+    template<class T> struct RampT
+    {
+        T a=0, b=0, d=0;
+        void to(T target,int length,bool snap) { a=snap?target:b; b=target; d=(b-a)/T(length); }
+        T at(int i) const { return a+d*T(i); }
+        bool active() const { return a!=0 || b!=0; }
+    };
+    using Ramp=RampT<float>;
+
     // One lane: three effect slots, then gain and pan. Host controls mirror the
     // reference lane parameters; the rest is hidden internal state.
     struct Lane
@@ -297,18 +318,23 @@ struct Rack final : Engine
         int status=-1, link=-1, order=-1, type[3]{}, param[12]{};
         bool on=true, muted=false, soloed=false, parallel=false, reverse=false;
         Unit unit[3];
-        float mod[12]{}, value[12]{}, left=1,right=1,wet=1,send=1;
-        Pair effects(Pair x)
+        float mod[12]{}, value[9]{};
+        Motion gain, pan, mix, post;
+        // weight = share of this lane in the output (mute and solo fade it over one
+        // segment). dry = dry share of the group this lane starts (Relay).
+        Ramp left, right, wet, send, weight, dry;
+        Pair effects(Pair x,int i)
         {
             Pair y=x;
             if (reverse) for (int j=2;j>=0;--j) y=unit[j].tick(y);
             else for (auto& u:unit) y=u.tick(y);
-            return wet>=1.f ? y : blend(x,y,wet);
+            const float m=wet.at(i);
+            return m>=1.f ? y : blend(x,y,m);
         }
-        Pair tick(Pair x)
+        Pair tick(Pair x,int i)
         {
-            const Pair y=effects(x);
-            return {y.l*left,y.r*right};
+            const Pair y=effects(x,i);
+            return {y.l*left.at(i),y.r*right.at(i)};
         }
     } lanes[7];
 
@@ -386,10 +412,13 @@ struct Rack final : Engine
     bool bands;
     int master, trim, blendId, reduce, crossover[4]{}, macro[8], sumMode=-1, outputMode=-1, slot0=-1, slot37=-1;
     int active[5]{}, count=0;
-    float sr=48000.f, inputLevel=1.f, outputLevel=1.f, masterMix=1.f;
+    float sr=48000.f, inputLevel=1.f;
+    Motion masterMotion, blendMotion, splitMotion[4];
+    Ramp outputLevel, masterMix;
+    RampT<double> cutoff[4];
     // Sample rate for the editor visual; written in prepare(), read relaxed from paint().
     std::atomic<float> viewRate{48000.f};
-    bool solo=false, bandSolo=false, firstUpdate=true, average=false, protection=false, silent=false;
+    bool solo=false, bandSolo=false, preSolo=false, firstUpdate=true, average=false, protection=false, silent=false;
 
     // Our lane index for reference lane k (1-based). Divide: lanes 1..5 are the
     // bands, reference lane 6 is Pre FX (our 0) and lane 7 is Post FX (our 6).
@@ -501,6 +530,11 @@ struct Rack final : Engine
             }
             lane.order=hidden(*this,choice(group,"Order",{"A B C","C B A"}));
         }
+        for (auto& lane:lanes) {
+            lane.gain.block(at(lane.gainId).initial); lane.pan.block(at(lane.panId).initial);
+            lane.mix.block(at(lane.mixId).initial);   lane.post.block(at(lane.postId).initial);
+        }
+        masterMotion.block(at(master).initial); blendMotion.block(at(blendId).initial);
         juce::StringArray sources{"Off","Macro 1","Macro 2","Macro 3","Macro 4","Macro 5","Macro 6","Macro 7","Macro 8",
                                   "LFO 1","LFO 2","Env 1","Env 2","Follow 1","Follow 2"};
         for (int i=1;i<=64;++i) sources.add("Slot "+S(i));
@@ -578,9 +612,11 @@ struct Rack final : Engine
             for (int i=0;i<4;++i) if (auto* param=at(crossover[i]).parameter) {
                 splitWatch[i].rack=this; splitWatch[i].s=i; param->addListener(&splitWatch[i]); watching=true;
             }
+            for (int i=0;i<4;++i) splitMotion[i].block(splitNorm(at(crossover[i]).initial));
             trackSplits();
         }
         firstUpdate=true;
+        snapNext=true;
         sleep.reset();
         count=0;
         for(auto& s:split) s={};
@@ -601,8 +637,6 @@ struct Rack final : Engine
         const float dt=float(block)/sr;
         const float c=firstUpdate?1.f:1.f-std::exp(-dt*350.f);
         inputLevel+=c*(gainDb(p(trim))-inputLevel);
-        outputLevel+=c*(hosttext::gainAmp(p(master))-outputLevel);
-        masterMix+=c*(p(blendId)-masterMix);
         protection=p(reduce)>.5f;
         average=!bands && p(sumMode)<.5f;
         silent=bands && hosttext::index(p(outputMode),3)==2;
@@ -621,6 +655,7 @@ struct Rack final : Engine
             if(src) lanes[int(p(r.target))].mod[int(p(r.dest))]+=sources[src]*p(r.depth)*.01f;
         }
         solo=bandSolo=false;
+        preSolo=bands && p(lanes[0].soloId)>.5f;
         int newCount=0;
         bool changed=false;
         for(int n=0;n<7;++n)
@@ -640,53 +675,111 @@ struct Rack final : Engine
             lane.parallel=!bands && n<6 && p(lane.link)>.5f;
             if(!on) continue;
             lane.reverse=p(lane.order)>.5f;
-            if(band) lane.send+=c*(clip(p(lane.postId))-lane.send);
-            for(int j=0;j<12;++j) {
-                float v=p(lane.param[j]);
-                if(j==9) v=clip(v+lane.mod[j]);
-                else if(j==10) v=clip(v+.5f*lane.mod[j]);
-                else if(j==11) v=clip(v+lane.mod[j]);
-                else v=clip(v*.01f+lane.mod[j]);
+            for(int j=0;j<9;++j) {
+                const float v=clip(p(lane.param[j])*.01f+lane.mod[j]);
                 lane.value[j]= c>=1.f ? v : lane.value[j]+c*(v-lane.value[j]);
             }
-            // Coefficients computed in double and rounded once (closest to the
-            // reference's per-sample results in a float op-order search).
-            const double gain=lane.value[9]==hosttext::gainUnity ? 1. : hosttext::gainAmpD(lane.value[9]);
-            const float pan=lane.value[10];
-            if (pan==.5f) lane.left=lane.right=float(gain);
-            else {
-                const double angle=double(pan)*1.5707963267948966;
-                lane.left=float(gain*1.4142135623730951*std::max(0.,std::cos(angle)));
-                lane.right=float(gain*1.4142135623730951*std::sin(angle));
-            }
-            lane.wet=lane.value[11];
             for(int j=0;j<3;++j) {
                 float* v=lane.value+3*j;
                 lane.unit[j].configure(int(p(lane.type[j])),v[0],v[1],v[2]);
             }
         }
         count=newCount;
-        if (bands) {
-            trackSplits();
-            for(int i=0;i<count-1;++i) {
-                auto& s=split[i];
-                if(changed) s={};
-                const double cut=splitFrequency(active[i]-1);
-                const double target=std::tan(3.14159265358979323846*std::min(cut/double(sr),.46));
-                s.g+=(changed||firstUpdate?1.:double(c))*(target-s.g);
-            }
-        }
+        bandsChanged|=changed;
         firstUpdate=false;
     }
+    bool bandsChanged=false, snapNext=true;
+
+    // Called once per host block: new targets for the controls that ramp.
+    void beginBlock()
+    {
+        for (auto& lane:lanes) {
+            lane.gain.block(p(lane.gainId)); lane.pan.block(p(lane.panId));
+            lane.mix.block(p(lane.mixId));   lane.post.block(p(lane.postId));
+        }
+        masterMotion.block(p(master)); blendMotion.block(p(blendId));
+        if (bands) { trackSplits(); for (int i=0;i<4;++i) splitMotion[i].block(effNorm[i]); }
+    }
+    // Coefficients for the segment that ends at sample j of an n-sample host
+    // block; update() has run for its start.
+    void beginSegment(int j,int n,int length)
+    {
+        const bool snap=snapNext;
+        snapNext=false;
+        const float main=masterMotion.at(j,n);
+        outputLevel.to(hosttext::gainCoef(main)*hosttext::panCoef(.5f).left,length,snap);
+        masterMix.to(blendMotion.at(j,n),length,snap);
+        for (auto& lane:lanes) {
+            const float gain=hosttext::gainCoef(clip(lane.gain.at(j,n)+lane.mod[9]));
+            const auto pan=hosttext::panCoef(clip(lane.pan.at(j,n)+.5f*lane.mod[10]));
+            lane.left.to(gain*pan.left,length,snap);
+            lane.right.to(gain*pan.right,length,snap);
+            lane.wet.to(clip(lane.mix.at(j,n)+lane.mod[11]),length,snap);
+            lane.send.to(clip(lane.post.at(j,n)),length,snap);
+        }
+        if (bands) {
+            for (int b=0;b<7;++b) {
+                const auto& lane=lanes[b];
+                const bool band=b>0 && b<6;
+                lanes[b].weight.to(lane.muted || (band && bandSolo && !lane.soloed) ? 0.f : 1.f,length,snap);
+            }
+            for (int i=0;i<count-1;++i) {
+                const int s=active[i]-1;
+                if (bandsChanged) split[i]={};
+                // Single-precision log map, as measured on the reference (the exact
+                // map leaves up to -117 dBFS at high splits, this one -138).
+                static const float low=std::log(60.f), high=std::log(12000.f);
+                const double cut=std::exp(splitMotion[s].at(j,n)*(high-low)+low);
+                cutoff[i].to(std::tan(3.14159265358979323846*std::min(cut/double(sr),.46)),length,snap||bandsChanged);
+            }
+            bandsChanged=false;
+        } else groupWeights(length,snap);
+    }
+    // Snap Heap-style lane shares. A disabled lane passes dry. Muted lanes and,
+    // under solo, non-soloed lanes are excluded: a single excluded lane passes
+    // dry, an excluded member of a parallel group drops out of the sum, and a
+    // parallel group with every member excluded passes dry. Measured quirk of the
+    // reference, reproduced here: once a parallel group whose FIRST lane is
+    // excluded has produced output from another member, every later fully
+    // excluded parallel group outputs silence instead of dry (27 cases, see
+    // Rack-QA.md).
+    void groupWeights(int length,bool snap)
+    {
+        bool silenceExcludedGroups=false;
+        for (int i=0;i<7;) {
+            const int first=i;
+            int members=0, included=0, passing=0;
+            bool next;
+            do {
+                const auto& lane=lanes[i++];
+                next=lane.parallel;
+                ++members;
+                if (!lane.on) { ++passing; ++included; }
+                else if (!excluded(lane)) ++included;
+            } while (next && i<7);
+            const float share=average&&included>1 ? 1.f/float(included) : 1.f;
+            float dry=float(passing)*share;
+            if (included==0) dry = members>1 && silenceExcludedGroups ? 0.f : 1.f;
+            else if (members>1 && excluded(lanes[first])) silenceExcludedGroups=true;
+            lanes[first].dry.to(dry,length,snap);
+            for (int k=first;k<i;++k) lanes[k].weight.to(lanes[k].on && !excluded(lanes[k]) ? share : 0.f,length,snap);
+            for (int k=first+1;k<i;++k) lanes[k].dry.to(0.f,length,snap);
+        }
+    }
+    bool excluded(const Lane& lane) const { return lane.on && (lane.muted || (solo && !lane.soloed)); }
+
     // Multipass-style: Pre FX, crossover into the enabled bands, Post FX sends.
-    Pair multiband(Pair x)
+    // A disabled Pre or Post lane is a plain pass-through: its gain, pan, effects
+    // and mute have no influence (measured), but Pre solo still applies.
+    Pair multiband(Pair x,int n)
     {
         auto& pre=lanes[0];
         auto& post=lanes[6];
-        const Pair preOut = pre.muted ? Pair{} : pre.tick(x);
+        const Pair preOut = pre.on ? pre.tick(x,n)*pre.weight.at(n) : x;
         PairD residual(preOut), parts[5]{}, dry(x);
         for(int i=0;i<count-1;++i) {
             auto& s=split[i];
+            s.g=cutoff[i].at(n);
             // Later cuts introduce phase rotation. Apply the same all-pass to
             // earlier leaves and the global dry leg, keeping the sum flat.
             for(int j=0;j<i;++j) parts[j]=s.align[j].allpass(parts[j],s.g);
@@ -694,54 +787,41 @@ struct Rack final : Engine
             parts[i]=s.cut(residual);
         }
         if (count>0) parts[count-1]=residual;
-        if (pre.soloed && !bandSolo) return x*(1.f-masterMix)+preOut*(masterMix*outputLevel);
+        const float mix=masterMix.at(n), level=outputLevel.at(n);
+        if (preSolo && !bandSolo) return x*(1.f-mix)+preOut*(mix*level);
         PairD sends{}, direct{};
         for(int i=0;i<count;++i) {
             auto& lane=lanes[active[i]];
-            if (lane.muted || (bandSolo && !lane.soloed)) continue;
-            const PairD y(lane.tick(parts[i].f()));
-            sends=sends+y*double(lane.send);
-            direct=direct+y*(1.-double(lane.send));
+            // Muted lanes keep running so their effects hold no stale audio.
+            const PairD y(lane.tick(parts[i].f(),n)*lane.weight.at(n));
+            const double send=lane.send.at(n);
+            sends=sends+y*send;
+            direct=direct+y*(1.-send);
         }
-        const PairD wet=(post.muted ? PairD{} : PairD(post.tick(sends.f())))+direct;
-        const double m=masterMix, gm=double(masterMix)*double(outputLevel);
+        const PairD wet=(post.on ? PairD(post.tick(sends.f(),n)*post.weight.at(n)) : sends)+direct;
+        const double m=mix, gm=double(mix)*double(level);
         return (dry*(1.-m)+wet*gm).f();
     }
     // Snap Heap-style: lanes in series; adjacent parallel links form groups that
-    // are summed. A disabled lane passes dry. Muted lanes and, under solo,
-    // non-soloed lanes are excluded: a single excluded lane passes dry, an
-    // excluded member of a parallel group drops out of the sum, and a parallel
-    // group with every member excluded passes dry. Measured quirk of the
-    // reference, reproduced here: once a parallel group whose FIRST lane is
-    // excluded has produced output from another member, every later fully
-    // excluded parallel group outputs silence instead of dry (27 cases, see
-    // Rack-QA.md).
-    Pair series(Pair x)
+    // are summed with the shares from groupWeights().
+    Pair series(Pair x,int n)
     {
         Pair y=x;
-        bool silenceExcludedGroups=false;
         for (int i=0;i<7;) {
-            const int first=i;
-            Pair sum{};
-            int members=0, included=0;
+            const float dry=lanes[i].dry.at(n);
+            Pair sum=dry==0.f ? Pair{} : y*dry;
             bool next;
             do {
                 auto& lane=lanes[i++];
                 next=lane.parallel;
-                ++members;
-                if (!lane.on) { sum=sum+y; ++included; continue; }
-                if (lane.muted || (solo && !lane.soloed)) continue;
-                sum=sum+lane.tick(y);
-                ++included;
+                if (!lane.on) continue;
+                const Pair out=lane.tick(y,n);
+                if (lane.weight.active()) sum=sum+out*lane.weight.at(n);
             } while(next && i<7);
-            const auto excluded=[&](int n){ const auto& l=lanes[n]; return l.on && (l.muted || (solo && !l.soloed)); };
-            if (included==0) y = (members>1 && silenceExcludedGroups) ? Pair{} : y;
-            else {
-                y=average&&included>1 ? sum*(1.f/float(included)) : sum;
-                if (members>1 && excluded(first)) silenceExcludedGroups=true;
-            }
+            y=sum;
         }
-        return x*(1.f-masterMix)+y*(masterMix*outputLevel);
+        const float mix=masterMix.at(n);
+        return x*(1.f-mix)+y*(mix*outputLevel.at(n));
     }
     void process(juce::AudioBuffer<float>& audio,juce::MidiBuffer&,double bpm) override
     {
@@ -750,27 +830,33 @@ struct Rack final : Engine
         for(auto& d:detector) d.configure(*this);
         float* l=audio.getWritePointer(0);
         float* r=audio.getWritePointer(1);
-        // 64-sample sub-blocks from the host block start, with the references'
-        // tail sleep: exact zeros once input and output stay below 2^-20.
-        for(int sub=0;sub<audio.getNumSamples();sub+=pw::TailSleep::block) {
-            const int len=std::min(int(pw::TailSleep::block),audio.getNumSamples()-sub);
+        // ceil(N/64) equal segments per host block, with the references' tail
+        // sleep: exact zeros once input and output stay below 2^-20.
+        const int total=audio.getNumSamples();
+        const int segments=(total+pw::TailSleep::block-1)/pw::TailSleep::block;
+        beginBlock();
+        for(int j=1;j<=segments;++j) {
+            const int sub=int(std::int64_t(total)*(j-1)/segments);
+            const int len=int(std::int64_t(total)*j/segments)-sub;
             const float inPeak=pw::TailSleep::peak(audio,sub,len);
-            if (sleep.skip(audio,sub,len)) { for(int c=0;c<len;c+=16) update(beats,std::min(16,len-c)); continue; }
+            const bool asleep=sleep.skip(audio,sub,len);
             for(int start=sub;start<sub+len;start+=16) {
                 const int end=std::min(start+16,sub+len);
                 update(beats,end-start);
+                if (start==sub) beginSegment(sub+len,total,len);
+                if (asleep) continue;
                 for(int i=start;i<end;++i) {
                     Pair in{l[i]*inputLevel,r[i]*inputLevel};
                     level=in.peak();
                     for(auto& d:detector) d.tick(in);
-                    auto out=bands?multiband(in):series(in);
+                    auto out=bands?multiband(in,i-sub):series(in,i-sub);
                     if(protection) out={std::tanh(out.l),std::tanh(out.r)};
                     if(silent) out={};
                     l[i]=out.l;
                     r[i]=out.r;
                 }
             }
-            if (sleep.after(inPeak,audio,sub,len)) clearTails();
+            if (!asleep && sleep.after(inPeak,audio,sub,len)) clearTails();
         }
     }
     pw::TailSleep sleep;

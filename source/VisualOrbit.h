@@ -151,7 +151,7 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
                 const float detune=p(b+9);
                 auto wave=[&](float ratio, juce::Colour ink,float weight) {
                     trace(18,442,[&](float t) {
-                        return .94f*Orbit::shapeWave(type,Orbit::frac(2*t*ratio),.002f,shape);
+                        return .94f*Orbit::shapeWave(type,Orbit::frac(2*t*ratio+(type==3?.5f:type==2?.25f:0.f)),.002f,shape);
                     },ink,weight);
                 };
                 for(int j=0;j<n && n>1;++j)

@@ -16,7 +16,8 @@
 //   nN=value          parameter N normalised 0..1
 //   group/label=value parameter by name, spaces removed, case-insensitive,
 //                     e.g. saturation/drive=80
-//   page=N            editor page (left list row, 0-based)
+//   page=N            editor page, 0-based: the group's place in creation order, which
+//                     for Divide, Orbit and Relay is not its row in the left list
 //   audio=none|sine|noise|impulse|note|chord   test signal (default sine;
 //                     note/chord send MIDI for Orbit, default for Orbit=chord)
 //   hz=F amp=A secs=S signal frequency, amplitude, seconds (220, 0.5, 1)
@@ -24,7 +25,9 @@
 //   file=PATH         WAV for Imprint/Prism/Orbit/Fold
 //   click=TEXT        press the editor button whose text is TEXT
 //                     (use _ for spaces), e.g. click=Spectrum
+//   side=1            keep the aux buses and play noise on the sidechain input
 //   scale=K           snapshot scale (1)
+//   size=WxH          resize the editor window first (default 1016x690)
 //   act=ACTION        input, applied in order after the editor opens (repeatable):
 //                     move:x:y  click:x:y[:m]  dclick:x:y[:m]  rclick:x:y[:m]
 //                     drag:x1:y1:x2:y2[:m[:steps]]  wheel:x:y:dy[:m]
@@ -34,8 +37,10 @@
 //                              (every menu prints its items and the pick; 0 = dismiss)
 //                     type:Text_With_Underscores   type into the open value
 //                              field and press Return
-//                     m = letters s shift, c ctrl, a alt, r right button.
-//                     Editor pixels (1016x690).
+//                     feed:TYPE[:HZ]  play 1 s more audio, then refresh the meters
+//                     drop:PATH  drop a .pwp patch or .wav file on the editor
+//                     m = letters s shift, c ctrl, a alt, r right button, m middle button.
+//                     Coordinates are window pixels (scale them if you use size=).
 //   dump=1            print every host parameter after the actions:
 //                     case, pN, name, normalised value, display text
 // Lines starting with # are ignored. A FILE of "-" reads stdin.
@@ -48,6 +53,7 @@ juce::AudioProcessor* buildDevice(int);
 const char* pwDeviceName(int);
 void pwSetPage(juce::AudioProcessor*, int);
 void pwSetFile(juce::AudioProcessor*, const juce::String&);
+void pwSetDefaultPreset(const juce::String&);
 void pwSetMenuHook(std::function<int(const juce::PopupMenu&)>);
 #include <deque>
 static std::deque<int> menuAnswers;   // queued by act=menu:N, used by the next menus
@@ -83,7 +89,8 @@ static void feed(juce::AudioProcessor& p, const juce::StringPairArray& o, int id
     String audio = o.getValue("audio", id == 6 ? "chord" : "sine");
     const float hz = o.getValue("hz", "220").getFloatValue(), amp = o.getValue("amp", "0.5").getFloatValue();
     const int total = int(rate * o.getValue("secs", "1").getDoubleValue()), block = 512;
-    juce::AudioBuffer<float> buf(2, block);
+    juce::AudioBuffer<float> buf(std::max({ 2, p.getTotalNumInputChannels(), p.getTotalNumOutputChannels() }), block);
+    const bool side = o.getValue("side", "0") != "0";
     juce::Random rng(1);
     juce::MidiBuffer midi;
     for (int at = 0; at < total; at += block) {
@@ -103,9 +110,20 @@ static void feed(juce::AudioProcessor& p, const juce::StringPairArray& o, int id
             else if (audio == "impulse") v = (at + i) % int(rate / 4) == 0 ? amp : 0.f;
             buf.setSample(0, i, v);
             buf.setSample(1, i, v);
+            if (side) for (int c = p.getMainBusNumInputChannels(); c < p.getTotalNumInputChannels(); ++c) buf.setSample(c, i, amp * (rng.nextFloat() * 2 - 1));
         }
         p.processBlock(buf, midi);
     }
+}
+
+// Depth-first search below a component (the editor wraps a scaled panel).
+template <class T> static T* findChild(juce::Component& root, std::function<bool(T&)> ok)
+{
+    for (auto* c : root.getChildren()) {
+        if (auto* t = dynamic_cast<T*>(c)) if (ok(*t)) return t;
+        if (auto* deeper = findChild<T>(*c, ok)) return deeper;
+    }
+    return nullptr;
 }
 
 // Synthetic mouse and keyboard input, sent straight to the component under the
@@ -115,6 +133,7 @@ struct Input {
     juce::Component* down = nullptr;
     juce::Point<float> downPos;
     juce::Time downTime;
+    std::function<void(const String&, float)> play;   // act=feed:TYPE:HZ
     explicit Input(juce::Component& r) : root(r) {}
     static juce::ModifierKeys mods(const String& m, bool button, bool right = false)
     {
@@ -122,7 +141,8 @@ struct Input {
         if (m.containsChar('s')) f |= juce::ModifierKeys::shiftModifier;
         if (m.containsChar('c')) f |= juce::ModifierKeys::ctrlModifier;
         if (m.containsChar('a')) f |= juce::ModifierKeys::altModifier;
-        if (button) f |= (right || m.containsChar('r')) ? juce::ModifierKeys::rightButtonModifier : juce::ModifierKeys::leftButtonModifier;
+        if (button && m.containsChar('m')) f |= juce::ModifierKeys::middleButtonModifier;
+        else if (button) f |= (right || m.containsChar('r')) ? juce::ModifierKeys::rightButtonModifier : juce::ModifierKeys::leftButtonModifier;
         return juce::ModifierKeys(f);
     }
     juce::Component* at(juce::Point<float> p)
@@ -140,6 +160,7 @@ struct Input {
     void press(juce::Point<float> p, const String& m, int clicks, bool right)
     {
         down = at(p); downPos = p; downTime = juce::Time::getCurrentTime();
+        if (std::getenv("VR_DEBUG")) std::cerr << "press " << typeid(*down).name() << " root " << root.getBounds().toString() << " child " << (root.getNumChildComponents() ? root.getChildComponent(0)->getBounds().toString() : juce::String("none")) << " local " << down->getLocalPoint(&root, p).toString() << "\n";
         down->mouseDown(event(down, p, mods(m, true, right), clicks, false));
     }
     void release(juce::Point<float> p, const String& m, int clicks, bool dragged, bool right)
@@ -167,13 +188,27 @@ struct Input {
     // m = any of s (shift) c (ctrl) a (alt) r (right button); coordinates in editor pixels.
     bool run(const String& a)
     {
+        if (a.startsWithIgnoreCase("feed:")) {
+            auto t = juce::StringArray::fromTokens(a, ":", "");
+            play(t[1], t.size() > 2 ? t[2].getFloatValue() : 220.f);
+            return true;
+        }
         if (a.startsWithIgnoreCase("menu:")) { menuAnswers.push_back(a.fromFirstOccurrenceOf(":", false, false).getIntValue()); return true; }
+        if (a.startsWithIgnoreCase("drop:")) {   // drop a .pwp or .wav file on the panel
+            auto path = juce::File::getCurrentWorkingDirectory().getChildFile(a.fromFirstOccurrenceOf(":", false, false)).getFullPathName();
+            auto* c = findChild<juce::Component>(root, [](juce::Component& x) { return dynamic_cast<juce::FileDragAndDropTarget*>(&x) != nullptr; });
+            auto* d = dynamic_cast<juce::FileDragAndDropTarget*>(c);
+            if (!d || !d->isInterestedInFileDrag({ path })) return false;
+            d->filesDropped({ path }, 0, 0);
+            return true;
+        }
         if (a.startsWithIgnoreCase("type:")) {
             String text = a.fromFirstOccurrenceOf(":", false, false).replaceCharacter('_', ' ');
-            for (auto* c : root.getChildren())
-                if (auto* t = dynamic_cast<juce::TextEditor*>(c))
-                    if (t->isVisible()) { t->setText(text, false); if (t->onReturnKey) t->onReturnKey(); return true; }
-            return false;
+            auto* t = findChild<juce::TextEditor>(root, [](juce::TextEditor& x) { return x.isVisible(); });
+            if (!t) return false;
+            t->setText(text, false);
+            if (t->onReturnKey) t->onReturnKey();
+            return true;
         }
         auto f = juce::StringArray::fromTokens(a, ":", "");
         auto num = [&](int i) { return f[i].getFloatValue(); };
@@ -213,17 +248,18 @@ struct Input {
             int code = keyCode(f[1]);
             if (code < 0) return false;
             juce::KeyPress k(code, mods(f[2], false), f[1].length() == 1 ? f[1][0] : 0);
-            for (juce::Component* c = root.getCurrentlyFocusedComponent(); c != nullptr; c = c->getParentComponent())
+            // Offscreen nothing has focus, so start at the panel, as after a click.
+            juce::Component* from = juce::Component::getCurrentlyFocusedComponent();
+            if (!from) from = root.getNumChildComponents() ? root.getChildComponent(0) : &root;
+            for (juce::Component* c = from; c != nullptr; c = c->getParentComponent())
                 if (c->keyPressed(k)) return true;
-            root.keyPressed(k);
             return true;
         }
         if (type == "button" && f.size() >= 2) {
-            String text = f[1].replaceCharacter('_', ' ');
-            for (auto* c : root.getChildren())
-                if (auto* b = dynamic_cast<juce::TextButton*>(c))
-                    if (b->getButtonText().equalsIgnoreCase(text) && b->onClick) { b->onClick(); return true; }
-            return false;
+            String text = a.fromFirstOccurrenceOf(":", false, false).replaceCharacter('_', ' ');
+            auto* b = findChild<juce::TextButton>(root, [&](juce::TextButton& x) { return x.getButtonText().equalsIgnoreCase(text) && x.onClick; });
+            if (b) b->onClick();
+            return b != nullptr;
         }
         return false;
     }
@@ -248,7 +284,8 @@ static bool render(int id, const String& line, const juce::File& outDir)
         else o.set(k.toLowerCase(), v);
     }
     const double rate = o.getValue("rate", "48000").getDoubleValue();
-    p->setPlayConfigDetails(id == 6 ? 0 : 2, 2, rate, 512);
+    if (o.getValue("side", "0") != "0") p->setRateAndBufferSizeDetails(rate, 512);   // keep the aux buses
+    else p->setPlayConfigDetails(id == 6 ? 0 : 2, 2, rate, 512);
     p->prepareToPlay(rate, 512);
     for (auto& k : o.getAllKeys()) {
         int index = -1;
@@ -258,7 +295,7 @@ static bool render(int id, const String& line, const juce::File& outDir)
             normalised = k.startsWith("n");
         } else if (byName.count(key(k))) index = byName[key(k)];
         else if (k.contains("/")) { std::cerr << name << ": unknown parameter " << k << "\n"; return false; }
-        if (index < 0 || k == "page" || k == "secs") continue;
+        if (index < 0 || k == "page" || k == "secs" || k == "side") continue;
         if (index >= params.size()) { std::cerr << name << ": parameter " << index << " out of range\n"; return false; }
         auto* r = dynamic_cast<juce::RangedAudioParameter*>(params[index]);
         float v = o[k].getFloatValue();
@@ -269,20 +306,28 @@ static bool render(int id, const String& line, const juce::File& outDir)
     if (o.containsKey("page")) pwSetPage(p.get(), o["page"].getIntValue());
     std::unique_ptr<juce::AudioProcessorEditor> ed(p->createEditorIfNeeded());
     if (!ed) { std::cerr << name << ": no editor\n"; return false; }
+    ed->setVisible(true);   // needed for hit-testing; nothing goes on the desktop
     if (o.containsKey("click")) {
         String text = o["click"].replaceCharacter('_', ' ');
-        bool found = false;
-        for (auto* c : ed->getChildren())
-            if (auto* b = dynamic_cast<juce::TextButton*>(c))
-                if (b->getButtonText().equalsIgnoreCase(text) && b->onClick) { b->onClick(); found = true; break; }
-        if (!found) { std::cerr << name << ": no button '" << text << "'\n"; return false; }
+        auto* b = findChild<juce::TextButton>(*ed, [&](juce::TextButton& x) { return x.getButtonText().equalsIgnoreCase(text) && x.onClick; });
+        if (b) b->onClick();
+        if (!b) { std::cerr << name << ": no button '" << text << "'\n"; return false; }
     }
+    if (o.containsKey("size")) ed->setSize(o["size"].upToFirstOccurrenceOf("x", false, true).getIntValue(), o["size"].fromFirstOccurrenceOf("x", false, true).getIntValue());
     auto* timer = dynamic_cast<juce::Timer*>(ed.get());
+    if (!timer)
+        if (auto* c = findChild<juce::Component>(*ed, [](juce::Component& x) { return dynamic_cast<juce::Timer*>(&x) != nullptr; }))
+            timer = dynamic_cast<juce::Timer*>(c);
     if (timer) {
         timer->stopTimer();
         for (int i = 0; i < 60; ++i) timer->timerCallback();
     }
     Input input(*ed);
+    input.play = [&](const String& type, float hz) {
+        auto f = o; f.set("audio", type); f.set("hz", String(hz));
+        feed(*p, f, id);
+        if (timer) for (int i = 0; i < 80; ++i) timer->timerCallback();
+    };
     for (auto& a : acts)
         if (!input.run(a)) { std::cerr << name << ": bad act '" << a << "'\n"; return false; }
     if (timer && !acts.isEmpty()) timer->timerCallback();
@@ -305,6 +350,7 @@ static bool render(int id, const String& line, const juce::File& outDir)
 int main(int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    pwSetDefaultPreset("-");   // never render the user's own default preset
     pwSetMenuHook([](const juce::PopupMenu& m) {
         String items;
         for (juce::PopupMenu::MenuItemIterator it(m); it.next();) {

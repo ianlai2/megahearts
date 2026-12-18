@@ -51,6 +51,13 @@ struct Engine {
     float p(int i) const noexcept { const auto& c=controls[size_t(i)]; return c.raw ? c.raw->load(std::memory_order_relaxed):c.initial; }
     // Sample rate of the last prepare(); safe to read from the editor (paint) thread.
     std::atomic<double> viewRate{48000.};
+    // Extra buses, set by the processor for the duration of each process() call.
+    // sidechain: the "Aux #1" input (Contour, Divide, Vertex, Relay), null when the
+    // host has not connected it. auxOut: Divide's five stereo aux outputs as
+    // L1,R1,L2,R2,...; already cleared, null when the host has not enabled them.
+    // Both have the same length as the stereo buffer.
+    std::array<const float*,2> sidechain{};
+    std::array<float*,10> auxOut{};
     virtual ~Engine()=default;
     virtual void prepare(double rate,int maxBlock)=0;
     virtual void process(juce::AudioBuffer<float>& stereo,juce::MidiBuffer& midi,double bpm)=0;
@@ -101,5 +108,44 @@ inline float parse(const juce::String& t){
     if(s.containsIgnoreCase("khz"))v*=1000;
     if(s.endsWithIgnoreCase("L"))v=-std::abs(v);
     return float(v);
+}
+// Number in a display text, in base units (kHz -> Hz, s -> ms; "L" = negative; "C" = 0).
+inline bool number(const juce::String& t,double& v){
+    auto s=t.replace(nb()," ").replace(juce::String::fromUTF8("\xe2\x88\x92"),"-").trim(); // U+2212 minus
+    if(s.equalsIgnoreCase("c")||s.equalsIgnoreCase("<c>")){v=0;return true;}
+    if(s.startsWithIgnoreCase("-inf")){v=-1e30;return true;}
+    if(s.startsWithIgnoreCase("inf")||s.startsWithIgnoreCase("+inf")){v=1e30;return true;}
+    int i=0;while(i<s.length()&&!juce::String("+-.0123456789").containsChar(s[i]))i++;
+    if(i>=s.length()||!s.substring(i).containsAnyOf("0123456789"))return false;
+    auto tail=s.substring(i);v=tail.getDoubleValue();
+    auto unit=tail.trimCharactersAtStart("+-.0123456789 ").toLowerCase();
+    if(unit.startsWith("k"))v*=1000;
+    else if(unit.startsWith("s")&&!unit.startsWith("st")&&!unit.startsWith("sem"))v*=1000;
+    if(unit=="l"||unit.endsWith(" l"))v=-std::abs(v);
+    return true;
+}
+// Normalised value whose display text matches a typed text: an exact text match, else
+// the closest number. For controls that define only normText (value -> text). Returns
+// the roundest value inside the matching range, or -1 if the text can't be read.
+inline double invert(const std::function<juce::String(double,int)>& show,const juce::String& typed){
+    auto want=typed.replace(nb()," ").trim();
+    double target=0;const bool numeric=number(want,target);
+    auto score=[&](double t){
+        auto s=show(t,128).replace(nb()," ").trim();double v=0;
+        if(s.equalsIgnoreCase(want))return -1.;
+        return numeric&&number(s,v)?std::abs(v-target):1e300;
+    };
+    constexpr int n=4096;
+    int best=-1;double err=1e299;
+    for(int i=0;i<=n;i++){double e=score(double(i)/n);if(e<err){err=e;best=i;if(e<0)break;}}
+    if(best<0)return -1;
+    int first=best,last=best;
+    while(last<n&&score(double(last+1)/n)<=err)++last;
+    const double lo=std::max(0.,double(first)/n-1./n),hi=std::min(1.,double(last)/n+1./n);
+    double a=1,b=0;
+    for(int i=0;i<=400;i++){double t=lo+(hi-lo)*i/400;if(score(t)<=err){a=std::min(a,t);b=std::max(b,t);}}
+    const double mid=a<=b?(a+b)*.5:double(best)/n;
+    for(int d=0;d<=7;d++){double k=std::pow(10.,d),r=std::round(mid*k)/k;if(r>=0&&r<=1&&score(r)<=err)return r;}
+    return mid;
 }
 }

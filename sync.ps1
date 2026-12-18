@@ -68,7 +68,7 @@ if (-not $CheckOnly) {
 $problems = New-Object System.Collections.Generic.List[string]
 $files = Get-ChildItem $repo -Recurse -File -Force | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }
 
-$blockedExt = '\.(npy|bin|wav|aif|aiff|flac|exe|dll|obj|lib|pdb|pyd|vst3|zip|phaseplant|multipass|snapheap|khs|ksch|kspa|ksh|log)$'
+$blockedExt = '\.(npy|bin|wav|ogg|mp3|aif|aiff|flac|exe|dll|obj|lib|pdb|pyd|vst3|zip|phaseplant|multipass|snapheap|khs|ksch|kspa|ksh|log)$'
 $userName = [regex]::Escape($env:USERNAME)
 $patterns = @(
     @{ n = 'private path'; r = '[A-Za-z]:[\\/]+Users[\\/]+' },
@@ -88,6 +88,9 @@ foreach ($f in $files) {
     if ($f.Length -gt 5MB) { $problems.Add("large file ($([math]::Round($f.Length/1MB,1)) MB): $rel"); continue }
     if ($f.Extension -match '^\.(png|jpg|jpeg|gif|webp)$') { continue }
     $text = [IO.File]::ReadAllText($f.FullName)
+    # Long numeric arrays are usually measured or copied data. Review their origin before publishing.
+    if ([regex]::IsMatch($text, '(?:[-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?f?\s*,\s*){64,}')) { $problems.Add("numeric table: $rel") }
+    if ([regex]::IsMatch($text, '[A-Za-z0-9+/]{200,}')) { $problems.Add("embedded blob: $rel") }
     foreach ($p in $patterns) {
         $m = [regex]::Match($text, $p.r, 'IgnoreCase')
         if ($m.Success) {

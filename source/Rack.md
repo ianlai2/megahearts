@@ -32,6 +32,14 @@ Each lane has three effect slots in series, or in reverse order if you choose **
 * **Solo** in Divide plays only the soloed bands. Soloing Pre FX lets you hear its output before the split. In Relay, lanes that are not soloed pass their input through.
 * **Post** in Divide sets how much of a band goes through Post FX; the rest goes straight to the output. In Relay it has no effect on the sound, as in the reference.
 
+* **Enabled** (editor only): a switched-off lane passes its input through and ignores its own gain, pan, mute and effects. In Divide, switching off a band removes its split instead (see above).
+
+A muted lane keeps running its effects in the background, so you don't hear old echoes when you unmute it.
+
+When you move a gain, pan, mix or split control, or automate it, the change is spread over one host audio block, as in the reference. Mute and solo fade over about 64 samples.
+
+You can also type values: `-6 dB`, `50%` (as amplitude) or `-inf` for gains, `30 L`, `25 R` or `C` for pan, `1.5 kHz` for splits, `250 ms` or `1.5 s` for times, and the name of a choice, such as `Square`.
+
 Main Gain and Main Mix act on the finished result. Main Gain changes only the processed signal, not the dry part of Main Mix.
 
 ## Routing (Relay)

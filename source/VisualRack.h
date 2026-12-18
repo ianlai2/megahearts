@@ -1,6 +1,8 @@
 #pragma once
 
 namespace pwvis {
+// Set by EditorSlots.h, which draws Enable, Mute and Solo over the key strip.
+inline bool laneButtons = false;
 inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent, int page)
 {
     using Str = juce::String;
@@ -12,7 +14,14 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
     const auto& r = static_cast<const Rack&>(e);
     const bool bands = id == 5;
     // Lane state as Rack::update() derives it: Enabled (hidden), Mute and Solo.
-    int active[5]{}, count = 0, effects[7]{}, slots[7][3]{};
+    #if defined(PW_RACK_MODEL) && PW_RACK_MODEL
+    constexpr int maxSlots = Rack::maxSlots;
+#else
+    constexpr int maxSlots = 3;
+#endif
+    // Loaded effects per lane in playing order: name, Mix control, not bypassed.
+    struct Fx { Str name; int mix = -1; bool on = true; } fx[7][maxSlots];
+    int active[5]{}, count = 0, effects[7]{};
     bool on[7]{}, mute[7]{}, soloed[7]{}, solo = false, bandSolo = false;
     for (int n = 0; n < 7; ++n) {
         const auto& l = r.lanes[n];
@@ -23,16 +32,28 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
         solo |= soloed[n];
         bandSolo |= band && soloed[n];
         if (band && on[n]) active[count++] = n;
-        for (int j = 0; j < 3; ++j) {
-            slots[n][j] = int(e.p(l.type[j]));
-            effects[n] += slots[n][j] != 0;
-        }
+        auto load = [&](int type, int mix, bool active_) {
+            if (const int kind = int(e.p(type))) fx[n][effects[n]++] = {e.controls[size_t(type)].options[kind], mix, active_};
+        };
+#if defined(PW_RACK_MODEL) && PW_RACK_MODEL
+        for (int j = 0; j < r.slotCount(n); ++j)
+            load(r.slotIds[n][j].type, r.slotIds[n][j].mix, e.p(r.slotIds[n][j].on) > .5f);
+#else
+        const bool reverse = e.p(l.order) > .5f;
+        for (int j = 0; j < 3; ++j) { const int k = reverse ? 2-j : j; load(l.type[k], l.param[3*k+2], true); }
+#endif
     }
     // Divide: a soloed Pre FX with no soloed band outputs Pre FX alone.
     const bool preOnly = bands && soloed[0] && !bandSolo;
-    // The editor's page list is every control group in creation order.
+    // The editor's page list: every control group in creation order, without the
+    // groups Panel::rackHidesGroup() leaves out (EditorSlots.h). Keep both in step.
     juce::StringArray groups;
-    for (const auto& c : e.controls) groups.addIfNotAlreadyThere(c.group);
+    for (const auto& c : e.controls) {
+#if defined(PW_RACK_MODEL) && PW_RACK_MODEL
+        if (c.group == "Routes" || c.group.startsWith("Matrix ")) continue;
+#endif
+        groups.addIfNotAlreadyThere(c.group);
+    }
     const Str shown = groups[page];
     auto laneName = [&](int n) -> Str {
         if (!bands) return "Lane "+Str(n+1);
@@ -232,18 +253,18 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
                 g.fillRoundedRectangle(float(bx),float(y),float(w),float(height),4.f);
                 g.setColour(ink.withMultipliedAlpha(focus ? 1.f : .52f));
                 g.drawRoundedRectangle(float(bx)+.5f,float(y)+.5f,float(w-1),float(height-1),4.f,1.f);
-                const bool reverse = e.p(l.order) > .5f;
+                // Three rows fit; a longer chain ends with how many more there are.
+                auto row = [&](int j) -> Str {
+                    if (j == 2 && effects[n] > 3) return "+"+Str(effects[n]-2)+" more";
+                    return j < effects[n] ? fx[n][j].name : Str("-");
+                };
+                auto lit = [&](int j) { return wet && j < effects[n] && fx[n][j].on; };
                 if (size == 1) {
                     const Str now = state(n);
                     label(g,now == "ON" ? "L"+Str(n+1) : "L"+Str(n+1)+"  "+now,bx+2,y+4,w-4,19,ink,
                           now == "ON" ? 14.f : 13.f,centre,true);
-                    for (int j = 0; j < 3; ++j) {
-                        int k = reverse ? 2-j : j;
-                        auto effect = slots[n][k];
-                        auto title = effect ? e.controls[size_t(l.type[k])].options[effect]
-                                            : Str::charToString("ABC"[k]) + "  -";
-                        label(g,title,bx+2,y+24+16*j,w-4,16,wet && effect ? white : muted,12.f,centre);
-                    }
+                    for (int j = 0; j < 3; ++j)
+                        label(g,row(j),bx+2,y+24+16*j,w-4,16,lit(j) ? white : muted,12.f,centre);
                     int barW = std::min(w-18,96);
                     float a = float(bx+(w-barW)/2);
                     line(g,a,y+81.f,a+barW,y+81.f,grid,3.f);
@@ -253,13 +274,8 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
                     if (w >= 240) {
                         label(g,title,bx+10,y,76,height,ink,font,juce::Justification::centredLeft,true);
                         int span = (w-90)/3;
-                        for (int j = 0; j < 3; ++j) {
-                            int k = reverse ? 2-j : j;
-                            int num = slots[n][k];
-                            auto name = num ? e.controls[size_t(l.type[k])].options[num]
-                                            : Str::charToString("ABC"[k]) + "  -";
-                            label(g,name,bx+86+j*span,y,span,height,wet && num ? white : muted,font,centre);
-                        }
+                        for (int j = 0; j < 3; ++j)
+                            label(g,row(j),bx+86+j*span,y,span,height,lit(j) ? white : muted,font,centre);
                     } else {
                         if (height > 32) {
                             label(g,title,bx,y,w,height/2,ink,12.f,centre,true);
@@ -281,23 +297,21 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
         if (n != 0) line(g,float(x),165,float(x),193,grid);
         Str name = bands ? (n == 0 ? Str("PRE") : n == 6 ? Str("POST") : "B"+Str(n))
                          : "L"+Str(n+1);
-        label(g,name+"   "+state(n),x,161,100,16,focus ? white : c,12.f,centre,true);
+        if (laneButtons) label(g,name,x+3,162,32,16,focus ? white : c,12.f,centre,true);
+        else label(g,name+"   "+state(n),x,161,100,16,focus ? white : c,12.f,centre,true);
         const auto& lane = r.lanes[n];
         // Gain, then pan when off centre, both as the knobs print them.
         Str info = text(lane.gainId);
         if (e.p(lane.panId) != .5f) info << "  " << text(lane.panId);
-        if (!enabled(n)) info = Str(effects[n])+" FX";
+        if (!enabled(n)) info = (laneButtons ? state(n)+"  " : Str())+Str(effects[n])+" FX";
         else if (bands && n > 0 && n < 6 && e.p(lane.postId) < 1.f)
             info = "Post "+text(lane.postId);
         label(g,info,x+2,177,96,16,muted,info.length() > 12 ? 11.f : 12.f,centre);
-        if (effects[n]) {
-            bool reverse = e.p(lane.order) > .5f;
-            for (int j = 0; j < 3; ++j) {
-                int k = reverse ? 2-j : j;
-                float a = float(x+12+26*j);
-                line(g,a,195,a+23,195,grid,2.f);
-                if (slots[n][k]) line(g,a,195,a+.23f*e.p(lane.param[3*k+2]),195,c,2.f);
-            }
+        // One bar per loaded effect, filled to its Mix.
+        for (int j = 0; j < effects[n]; ++j) {
+            const float w = 76.f/float(std::max(3,effects[n])), a = float(x+12)+w*float(j);
+            line(g,a,195,a+w-3.f,195,grid,2.f);
+            line(g,a,195,a+(w-3.f)*.01f*e.p(fx[n][j].mix),195,fx[n][j].on ? c : muted,2.f);
         }
     }
 }

@@ -34,9 +34,9 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     const double drive=e.p(0)*.01, fuzz=e.p(1)*.01, width=e.p(2),
                  hz=e.p(3), mix=e.p(4)*.01;
     // The processor's own static shaper (output / envelope for input / envelope),
-    // so the curve is exactly what process() applies at unit Color gain. The mix
-    // law is drawn in the same frame; the .12/.88 half-sample interpolation and
-    // the stereo delay are not part of the static curve.
+    // so the curve is exactly what process() applies to a slow signal with Color at
+    // 50 Hz. The mix law is drawn in the same frame; the resampling filters, the
+    // output limiter and the stereo delay are not part of the static curve.
     auto transfer=[=](double u) { return pw::Ember::shape(u,drive,fuzz); };
     label(g,"SHAPER TRANSFER",18,9,150,18,white,13,J::centredLeft,true);
     line(g,192,18,211,18,muted);
@@ -46,8 +46,10 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     line(g,322,18,341,18,accent,2.5f);
     label(g,"Mix  "+controlText(e,4),347,9,90,18,accent,13,J::centredLeft,true);
     constexpr float x0=46.5f, x1=424.5f, midY=104.5f, plotH=64.f;
-    // Shaper and mix law are monotonic, so the ends bound the curve.
-    const float limit=std::max(1.f,float(std::ceil(10.*std::max(std::abs(transfer(-1.)),std::abs(transfer(1.)))-1e-6)*.1));
+    // High Drive folds back and Fuzz cuts a notch, so scan the curve for its extent.
+    double extent=1.;
+    for(int i=-200;i<=200;++i) extent=std::max(extent,std::abs(transfer(i*.005)));
+    const float limit=float(std::ceil(10.*extent-1e-6)*.1);
     const float scaleY=plotH/limit;
     for(int i=0;i<=8;++i) {
         const float x=x0+(x1-x0)*i/8.f, y=midY+(i-4)*plotH/4.f;
@@ -94,8 +96,9 @@ inline void ember(juce::Graphics& g, const Engine& e, juce::Colour accent)
     // Color pre-emphasis: the processor's own fit (pw::Ember::color), net gain
     // trim*|H| in dB, 0 dB at the middle grid line, +-12 dB full scale.
     label(g,"COLOR",470,9,60,18,white,13,J::centredLeft,true);
-    // Same filter design and sample rate as the processor (viewRate is stored in prepare()).
-    const double rate=juce::jlimit(8000.,768000.,e.viewRate.load(std::memory_order_relaxed));
+    // Same filter design as the processor, which runs it at twice the sample rate
+    // (viewRate is stored in prepare()).
+    const double rate=2.*juce::jlimit(8000.,768000.,e.viewRate.load(std::memory_order_relaxed));
     const auto fit=pw::Ember::color(hz);
     const bool coloured=fit.db>0;
     const auto eq=pw::Coeff::make(1,fit.hz*fit.ratio,fit.q,fit.db,rate);

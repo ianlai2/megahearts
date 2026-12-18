@@ -31,6 +31,12 @@ template<class P> struct NormText final : P {
     std::function<S(double,int)> text;
     template<class... A> explicit NormText(std::function<S(double,int)> t,A&&... a):P(std::forward<A>(a)...),text(std::move(t)){}
     String getText(float v,int n)const override{return text(double(v),n);}
+    // A name given by the user (macros) replaces the built-in host name.
+    S title;
+    CriticalSection titleLock;
+    void rename(S t){const ScopedLock guard(titleLock);title=t;}
+    S custom()const{const ScopedLock guard(titleLock);return title;}
+    String getName(int n)const override{auto t=custom();return t.isEmpty()?P::getName(n):t.substring(0,n);}
 };
 // A float parameter that reports a fixed number of discrete steps to the host
 // while keeping its own curve and text.
@@ -52,6 +58,7 @@ std::unique_ptr<RangedAudioParameter> makeParameter(const Engine::Control& c,int
         auto attrs=AudioParameterBoolAttributes().withLabel(c.unit)
             .withStringFromValueFunction([toText,labels](bool b,int n){return toText?toText(b?1.f:0.f,n):labels[b?1:0];})
             .withValueFromStringFunction([fromText,labels](const S& t){return fromText?fromText(t)>=.5f:t.trim().equalsIgnoreCase(labels[1]);});
+        if(c.normText&&!fromText)attrs=attrs.withValueFromStringFunction([show=c.normText](const S& t){return pwtext::invert(show,t)>=.5;});
         if(c.normText)return std::make_unique<NormText<AudioParameterBool>>(c.normText,id,name,c.initial>=.5f,attrs);
         return std::make_unique<AudioParameterBool>(id,name,c.initial>=.5f,attrs);
     }
@@ -78,6 +85,8 @@ std::unique_ptr<RangedAudioParameter> makeParameter(const Engine::Control& c,int
     auto attrs=AudioParameterFloatAttributes().withLabel(c.unit);
     if(toText)attrs=attrs.withStringFromValueFunction([toText](float v,int n){return toText(v,n);});
     if(fromText)attrs=attrs.withValueFromStringFunction([fromText](const S& t){return fromText(t);});
+    else if(c.normText)attrs=attrs.withValueFromStringFunction([show=c.normText,range,init=c.initial](const S& t){
+        double n=pwtext::invert(show,t);return n<0?init:range.convertFrom0to1(float(n));});
     if(c.hostSteps>1)return std::make_unique<Stepped<AudioParameterFloat>>(c.hostSteps,c.normText,id,name,range,c.initial,attrs);
     if(c.normText)return std::make_unique<NormText<AudioParameterFloat>>(c.normText,id,name,range,c.initial,attrs);
     return std::make_unique<AudioParameterFloat>(id,name,range,c.initial,attrs);
@@ -91,11 +100,10 @@ State::ParameterLayout layout(Engine& e){
         ownBypass|=c.bypass&&!c.hidden;
         ++i;
     }
-    // Every reference device ends its host list with "Bypass" (unless placed
-    // earlier) and a "MIDI" parameter that shows no text.
+    // Every reference device ends its host list with "Bypass" (unless placed earlier).
+    // Their trailing "MIDI" entries are the VST3 wrapper's controller proxies, which
+    // JUCE adds because every device has a MIDI input (see CMakeLists.txt).
     if(!ownBypass)l.add(std::make_unique<NormText<AudioParameterBool>>([](double v,int){return S(v>.5?"On":"Off");},ParameterID{"bypass",1},"Bypass",false));
-    l.add(std::make_unique<AudioParameterFloat>(ParameterID{"midi",1},"MIDI",NormalisableRange<float>(0,1),0.f,
-        AudioParameterFloatAttributes().withStringFromValueFunction([](float,int){return S();})));
     return l;
 }
 // A parameter that is not exposed to the host. Keeps p() working through a
@@ -103,14 +111,17 @@ State::ParameterLayout layout(Engine& e){
 struct Hidden final : AudioProcessorParameter::Listener {
     std::unique_ptr<RangedAudioParameter> param;
     std::atomic<float> raw{0};
+    std::function<void(float)> changed;
+    std::function<void(bool)> gesture;
     explicit Hidden(std::unique_ptr<RangedAudioParameter> p):param(std::move(p)){
         raw.store(param->convertFrom0to1(param->getValue()));param->addListener(this);
     }
     ~Hidden()override{param->removeListener(this);}
-    void parameterValueChanged(int,float v)override{raw.store(param->convertFrom0to1(v));}
-    void parameterGestureChanged(int,bool)override{}
+    void parameterValueChanged(int,float v)override{raw.store(param->convertFrom0to1(v));if(changed)changed(v);}
+    void parameterGestureChanged(int,bool on)override{if(gesture)gesture(on);}
 };
-struct Processor final : AudioProcessor {
+extern S pwDefaultPreset;
+struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     int id;
     std::unique_ptr<Engine> eng;
     State state;
@@ -121,31 +132,114 @@ struct Processor final : AudioProcessor {
     std::atomic<double> rate{48000};
     CriticalSection fileLock;
     S wave;
-    int page=0;
+    int page=-1;                      // editor page (group in creation order); -1 = first in the list
+    std::atomic<float> uiScale{1.f};  // editor size relative to 1016x690, saved with the host session
     std::vector<std::unique_ptr<Hidden>> hidden;
     AudioProcessorParameter* bypassParam=nullptr;
     AudioBuffer<float> bypassDelay;
     int bypassPos=0;
     static BusesProperties io(int i){
         BusesProperties b;
-        if(i!=6)b.addBus(true,"Input",AudioChannelSet::stereo(),true);
-        b.addBus(false,"Output",AudioChannelSet::stereo(),true);
+        // Names, order, width and default state as measured on the references.
+        const auto stereo=AudioChannelSet::stereo();
+        if(i!=6)b.addBus(true,"In",stereo,true);
+        if(hasSidechain(i))b.addBus(true,"Aux #1",stereo,true);
+        b.addBus(false,"Out",stereo,true);
+        if(i==5)for(int n=1;n<=5;n++)b.addBus(false,"Aux #"+S(n),stereo,true);
         return b;
     }
-    Processor(int i):AudioProcessor(io(i)),id(i),eng(makeDevice(id)),state(*this,nullptr,Identifier(names[id]),layout(*eng)){
+    static bool hasSidechain(int i){return i==0||i==5||i==8||i==9;}
+    // Sidechain copy: the input channels may be the same memory as output channels.
+    AudioBuffer<float> side,monoRight;
+    std::array<std::atomic<float>,fftN> sideAudio{};
+    std::atomic<int> sideHead{0};
+    std::atomic<bool> sideActive{false};
+    // MIDI CC bindings and automation slots, by engine control index.
+    std::vector<std::atomic<int>> ccOf;               // controller number or -1
+    std::atomic<int> learning{-1};
+    std::array<RangedAudioParameter*,65> slotParam{}; // host parameters of slots 1-64
+    std::array<std::atomic<int>,65> slotTarget;       // control or -1
+    std::vector<int> slotAt;                          // host parameter index -> slot, 0 = none
+    static bool& linking(){static thread_local bool on=false;return on;}
+    static void link(RangedAudioParameter* p,float v){linking()=true;p->setValueNotifyingHost(v);linking()=false;}
+    void parameterValueChanged(int index,float v)override{
+        if(linking()||!isPositiveAndBelow(index,int(slotAt.size()))||!slotAt[size_t(index)])return;
+        const int k=slotTarget[size_t(slotAt[size_t(index)])];
+        if(k>=0)link(eng->controls[size_t(k)].parameter,v);
+    }
+    void parameterGestureChanged(int,bool)override{}
+    bool valid(int k)const{return isPositiveAndBelow(k,int(ccOf.size()));}
+    int automationSlot(int k)const{
+        if(k>=0)for(int n=1;n<=64;n++)if(slotTarget[size_t(n)]==k)return n;
+        return 0;
+    }
+    // Slots drive controls that are not host parameters themselves. Assigning sets the
+    // slot to the control's value, so nothing jumps; afterwards both move together.
+    bool setAutomationSlot(int k,int slot){
+        if(!valid(k)||slot<0||slot>64)return false;
+        auto& c=eng->controls[size_t(k)];
+        if(slot){
+            const int owner=slotTarget[size_t(slot)];
+            if(!c.hidden||!slotParam[size_t(slot)]||(owner>=0&&owner!=k))return false;
+        }
+        if(int old=automationSlot(k))slotTarget[size_t(old)]=-1;
+        if(slot){link(slotParam[size_t(slot)],c.parameter->getValue());slotTarget[size_t(slot)]=k;}
+        return true;
+    }
+    // Macros 1-8 of Divide, Orbit and Relay can be renamed. The name is the host
+    // parameter's title and is saved with the state.
+    using Macro=NormText<AudioParameterFloat>;
+    Macro* macro(int k)const{
+        if(!valid(k)||eng->controls[size_t(k)].group!="Macros")return nullptr;
+        return dynamic_cast<Macro*>(eng->controls[size_t(k)].parameter);
+    }
+    S controlName(int k)const{if(auto* m=macro(k))if(auto t=m->custom();t.isNotEmpty())return t;return eng->controls[size_t(k)].label;}
+    void renameMacro(int k,S name){
+        if(auto* m=macro(k)){m->rename(cleanName(name));updateHostDisplay(ChangeDetails().withParameterInfoChanged(true));}
+    }
+    static S cleanName(const S& t){return t.removeCharacters("\r\n\t").trim().substring(0,32);}
+    MidiKeyboardState keys;                           // Orbit's on-screen keyboard
+    int midiCC(int k)const{return valid(k)?ccOf[size_t(k)].load():-1;}
+    int learningControl()const{return learning;}
+    void learnMidi(int k){learning=valid(k)?k:-1;}
+    void clearMidi(int k){if(valid(k))ccOf[size_t(k)]=-1;}
+    void controllers(const MidiBuffer& midi){
+        for(const auto event:midi){
+            if(event.numBytes!=3||(event.data[0]&0xf0)!=0xb0)continue;
+            const int cc=event.data[1];
+            const int want=learning.exchange(-1);
+            if(valid(want))ccOf[size_t(want)]=cc;
+            for(size_t k=0;k<ccOf.size();k++)if(ccOf[k]==cc)eng->controls[k].parameter->setValueNotifyingHost(event.data[2]/127.f);
+        }
+    }
+    Processor(int i):AudioProcessor(io(i)),id(i),eng(makeDevice(id)),state(*this,nullptr,Identifier(names[id]),layout(*eng)),ccOf(eng->controls.size()){
+        for(auto& c:ccOf)c=-1;
+        for(auto& t:slotTarget)t=-1;
+        for(auto& v:sideAudio)v.store(0);
+        slotAt.resize(size_t(getParameters().size()),0);
         int k=0;
         for(auto& c:eng->controls){
             if(c.hidden){
                 hidden.push_back(std::make_unique<Hidden>(makeParameter(c,k)));
                 c.parameter=hidden.back()->param.get();c.raw=&hidden.back()->raw;
+                hidden.back()->changed=[this,k](float v){if(!linking())if(int n=automationSlot(k))link(slotParam[size_t(n)],v);};
+                hidden.back()->gesture=[this,k](bool on){if(int n=automationSlot(k)){if(on)slotParam[size_t(n)]->beginChangeGesture();else slotParam[size_t(n)]->endChangeGesture();}};
             }else{c.parameter=state.getParameter(paramID(c,k));c.raw=state.getRawParameterValue(paramID(c,k));}
             if(c.bypass&&!c.hidden)bypassParam=c.parameter;
+            if(c.hostName.startsWith("Automation slot "))if(int n=c.hostName.substring(16).getIntValue();n>=1&&n<=64){
+                slotParam[size_t(n)]=c.parameter;slotAt[size_t(c.parameter->getParameterIndex())]=n;c.parameter->addListener(this);
+            }
             ++k;
         }
         if(!bypassParam)bypassParam=state.getParameter("bypass");
         for(auto& sample:audio)sample.store(0);
         for(auto& m:meter)m.store(0);
+        // A preset set as the default applies to new instances, before host recall.
+        File start=pwDefaultPreset.isNotEmpty()?File(File::isAbsolutePath(pwDefaultPreset)?pwDefaultPreset:S())
+            :File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("Prism Works").getChildFile(names[id]).getChildFile("Default.pwp");
+        if(start.existsAsFile()&&start.getSize()<=4000000)apply(ValueTree::fromXml(start.loadFileAsString()));
     }
+    ~Processor()override{for(auto* p:slotParam)if(p)p->removeListener(this);}
     bool supportsFile()const{return id==1||id==4||id==6||id==7;}
     S fileName(){ScopedLock guard(fileLock);return wave;}
     void setFile(S path){
@@ -157,7 +251,7 @@ struct Processor final : AudioProcessor {
         eng->loadFile(f.existsAsFile()?f:File());
     }
     const S getName() const override{return S("PW ")+names[id];}
-    bool acceptsMidi()const override{return id==6;}
+    bool acceptsMidi()const override{return true;}
     bool producesMidi()const override{return false;}
     double getTailLengthSeconds()const override{return id==1?30.:id==5||id==9||id==6?15.:2.;}
     int getNumPrograms() override{return 1;}
@@ -168,44 +262,90 @@ struct Processor final : AudioProcessor {
     void prepareToPlay(double sr,int n)override{
         rate=sr;eng->viewRate.store(sr);eng->prepare(sr,std::max(n,1));setLatencySamples(eng->latency());
         bypassDelay.setSize(2,eng->latency()+1);bypassDelay.clear();bypassPos=0;
+        side.setSize(2,std::max(n,1));monoRight.setSize(1,std::max(n,1));sideActive=false;
     }
     AudioProcessorParameter* getBypassParameter()const override{return bypassParam;}
-    // Bypass keeps the reported latency, so switching it never shifts the audio.
-    void processBlockBypassed(Buffer& b,MidiBuffer& midi)override{
-        midi.clear();
-        if(id==6||b.getNumChannels()<2){b.clear();return;}
-        int size=bypassDelay.getNumSamples();
-        if(size<=1)return;
+    // Stereo view of the main bus. The references accept mono: a mono input feeds both
+    // sides, and a mono output is the left channel (measured on Snap Heap).
+    // Copies the sidechain out first, then clears every channel beyond the main output.
+    Buffer mainBus(Buffer& b){
+        const int n=b.getNumSamples(),total=b.getNumChannels();
+        const int in=getMainBusNumInputChannels(),out=getMainBusNumOutputChannels();
+        eng->sidechain={};eng->auxOut={};
+        const int extra=hasSidechain(id)?getChannelCountOfBus(true,1):0;
+        bool fed=extra>0&&total>=in+extra;
+        if(fed){
+            side.setSize(2,n,false,false,true);
+            for(int c=0;c<2;c++)side.copyFrom(c,0,b,in+std::min(c,extra-1),0,n);
+            eng->sidechain={side.getReadPointer(0),side.getReadPointer(1)};
+            int w=sideHead.load();
+            for(int j=0;j<n;j++){sideAudio[size_t(w)].store(.5f*(side.getSample(0,j)+side.getSample(1,j)),std::memory_order_relaxed);w=(w+1)%fftN;}
+            sideHead.store(w);
+        }
+        sideActive=fed;
+        float* ch[2]{b.getWritePointer(0),nullptr};
+        if(out<2||total<2){monoRight.setSize(1,n,false,false,true);ch[1]=monoRight.getWritePointer(0);
+            if(in==2&&total>1)monoRight.copyFrom(0,0,b,1,0,n);}
+        else ch[1]=b.getWritePointer(1);
+        if(in==1||total<2)FloatVectorOperations::copy(ch[1],ch[0],n);
+        for(int c=std::max(1,out);c<total;c++)b.clear(c,0,n);
+        if(id==5)for(int bus=1,c=out;bus<=5;bus++){
+            const int width=getChannelCountOfBus(false,bus);
+            if(width==2&&c+1<total){eng->auxOut[size_t(2*bus-2)]=b.getWritePointer(c);eng->auxOut[size_t(2*bus-1)]=b.getWritePointer(c+1);}
+            c+=width;
+        }
+        return Buffer(ch,2,n);
+    }
+    // Dry signal at the reported latency, so switching bypass never shifts the audio.
+    // Runs in every block; with `replace` it also overwrites the output.
+    void dryPath(Buffer& b,bool replace){
+        const int size=bypassDelay.getNumSamples();
+        if(size<=1)return;   // no latency: the input already is the dry signal
         for(int i=0;i<b.getNumSamples();i++){
+            const int next=(bypassPos+1)%size;
             for(int c=0;c<2;c++){
                 bypassDelay.setSample(c,bypassPos,b.getSample(c,i));
-                b.setSample(c,i,bypassDelay.getSample(c,(bypassPos+1)%size));
+                if(replace)b.setSample(c,i,bypassDelay.getSample(c,next));
             }
-            bypassPos=(bypassPos+1)%size;
+            bypassPos=next;
         }
     }
+    // JUCE calls this only for plugins without their own bypass parameter. Ours all have
+    // one, so processBlock checks it; both ways end in run().
+    void processBlockBypassed(Buffer& whole,MidiBuffer& midi)override{run(whole,midi,true);}
+    void processBlock(Buffer& whole,MidiBuffer& midi)override{run(whole,midi,bypassParam->getValue()>=.5f);}
+    // Main buses: mono or stereo, aux buses: mono, stereo or not connected.
     bool isBusesLayoutSupported(const BusesLayout& b)const override{
-        return b.getMainOutputChannelSet()==AudioChannelSet::stereo() && (id==6||b.getMainInputChannelSet()==AudioChannelSet::stereo());
+        auto ok=[](const AudioChannelSet& c){return c==AudioChannelSet::mono()||c==AudioChannelSet::stereo();};
+        if(!ok(b.getMainOutputChannelSet())||(id!=6&&!ok(b.getMainInputChannelSet())))return false;
+        for(auto* list:{&b.inputBuses,&b.outputBuses})for(int i=1;i<list->size();i++)if(!list->getReference(i).isDisabled()&&!ok(list->getReference(i)))return false;
+        return true;
     }
     void releaseResources()override{}
-    void processBlock(Buffer& b,MidiBuffer& midi)override{
+    void run(Buffer& whole,MidiBuffer& midi,bool bypassed){
         ScopedNoDenormals guard;
-        int n=b.getNumSamples();
-        if(!n||b.getNumChannels()<2){b.clear();return;}
+        controllers(midi);
+        int n=whole.getNumSamples();
+        if(!n||!whole.getNumChannels()){whole.clear();return;}
+        auto b=mainBus(whole);
         double bpm=120;
         if(auto* ph=getPlayHead())if(auto pos=ph->getPosition())if(auto tempo=pos->getBpm())bpm=std::clamp(*tempo,10.,999.);
-        if(id==6)b.clear();
+        if(id==6){b.clear();keys.processNextMidiBuffer(midi,0,n,true);}
         auto peak=[&](int slot,float v){
             meter[slot].store(std::max(v,float(meter[slot].load()*exp(-n*4./rate.load()))));
         };
         for(int c=0;c<2;c++)peak(c,b.getMagnitude(c,0,n));
-        eng->process(b,midi,bpm);
+        dryPath(b,bypassed&&id!=6);
+        // A bypassed synth keeps following its notes, but is silent.
+        if(!bypassed||id==6)eng->process(b,midi,bpm);
+        if(bypassed&&id==6)b.clear();
         midi.clear();
         for(int c=0;c<2;c++){
             auto* samples=b.getWritePointer(c);
             for(int i=0;i<n;i++)if(!std::isfinite(samples[i]))samples[i]=0;
             peak(2+c,b.getMagnitude(c,0,n));
         }
+        for(auto* aux:eng->auxOut)if(aux)for(int i=0;i<n;i++)if(!std::isfinite(aux[i]))aux[i]=0;
         int w=head.load();
         for(int j=0;j<n;j++){
             audio[w].store(.5f*(b.getSample(0,j)+b.getSample(1,j)),std::memory_order_relaxed);
@@ -226,6 +366,20 @@ struct Processor final : AudioProcessor {
             }
             v.appendChild(h,nullptr);
         }
+        ValueTree maps("MAPPINGS");
+        for(int k=0;k<int(eng->controls.size());k++){
+            const int slot=automationSlot(k),cc=midiCC(k);
+            if(!slot&&cc<0)continue;
+            ValueTree m("MAP",{{"id",paramID(eng->controls[size_t(k)],k)}});
+            if(slot)m.setProperty("slot",slot,nullptr);
+            if(cc>=0)m.setProperty("cc",cc,nullptr);
+            maps.appendChild(m,nullptr);
+        }
+        if(maps.getNumChildren())v.appendChild(maps,nullptr);
+        ValueTree titles("MACROS");
+        for(int k=0;k<int(eng->controls.size());k++)if(auto* m=macro(k))if(auto t=m->custom();t.isNotEmpty())
+            titles.appendChild(ValueTree("MACRO",{{"id",paramID(eng->controls[size_t(k)],k)},{"name",t}}),nullptr);
+        if(titles.getNumChildren())v.appendChild(titles,nullptr);
         return v;
     }
     bool apply(ValueTree v){
@@ -233,6 +387,13 @@ struct Processor final : AudioProcessor {
         auto copy=v.createCopy();
         auto h=copy.getChildWithName("HIDDEN");
         if(h.isValid())copy.removeChild(h,nullptr);
+        auto maps=copy.getChildWithName("MAPPINGS");
+        if(maps.isValid())copy.removeChild(maps,nullptr);
+        auto titles=copy.getChildWithName("MACROS");
+        if(titles.isValid())copy.removeChild(titles,nullptr);
+        // Patches from before the "MIDI" stand-in parameter was removed still list it.
+        auto old=copy.getChildWithProperty("id","midi");
+        if(old.isValid())copy.removeChild(old,nullptr);
         // Match saved parameters by ID, not position: the state tree may list them in
         // any order. Reject a state with a duplicate, missing, unknown or non-finite entry.
         StringArray hostIDs;int k=0;
@@ -245,6 +406,9 @@ struct Processor final : AudioProcessor {
             if(!a.hasProperty("value")||!std::isfinite(float(a["value"]))||!hostIDs.contains(pid)||seen.contains(pid))return false;
             seen.add(pid);
         }
+        learning=-1;
+        for(auto& t:slotTarget)t=-1;
+        for(auto& c:ccOf)c=-1;
         state.replaceState(copy);
         k=0;
         for(auto& c:eng->controls){
@@ -255,12 +419,33 @@ struct Processor final : AudioProcessor {
             }
             ++k;
         }
+        for(auto m:maps)for(int j=0;j<int(eng->controls.size());j++)if(m["id"].toString()==paramID(eng->controls[size_t(j)],j)){
+            if(int slot=int(m.getProperty("slot",0));slot>0)setAutomationSlot(j,slot);
+            if(int cc=int(m.getProperty("cc",-1));cc>=0&&cc<=127)ccOf[size_t(j)]=cc;
+            break;
+        }
+        bool renamed=false;
+        for(int j=0;j<int(eng->controls.size());j++)if(auto* m=macro(j)){
+            auto t=cleanName(titles.getChildWithProperty("id",paramID(eng->controls[size_t(j)],j))["name"].toString());
+            if(t!=m->custom()){m->rename(t);renamed=true;}
+        }
+        if(renamed)updateHostDisplay(ChangeDetails().withParameterInfoChanged(true));
         setFile(v["sourceWav"].toString());
         return true;
     }
-    void getStateInformation(MemoryBlock& m)override{MemoryOutputStream os(m,false);snapshot().writeToStream(os);}
-    void setStateInformation(const void* d,int n)override{if(n>0)apply(ValueTree::readFromData(d,size_t(n)));}
+    void getStateInformation(MemoryBlock& m)override{
+        auto v=snapshot();v.setProperty("uiScale",uiScale.load(),nullptr);
+        MemoryOutputStream os(m,false);v.writeToStream(os);
+    }
+    void setStateInformation(const void* d,int n)override{
+        if(n<=0)return;
+        auto v=ValueTree::readFromData(d,size_t(n));
+        if(apply(v)){float k=float(v.getProperty("uiScale",1.f));if(std::isfinite(k))uiScale=jlimit(.6f,2.5f,k);}
+    }
 };
+// Test hook: "" = the user's default preset, "-" = none, or the path of another file.
+S pwDefaultPreset;
+#define PW_MAPPING_API 1
 // Test hook (work/visrender): when set, editor menus return this item id at once.
 std::function<int(const PopupMenu&)> pwMenuHook;
 #include "Editor.h"
@@ -271,5 +456,22 @@ const char* pwDeviceName(int i){return i>=0&&i<10?pw::names[i]:nullptr;}
 void pwSetPage(juce::AudioProcessor* p,int page){if(auto* d=dynamic_cast<pw::Processor*>(p))d->page=page;}
 void pwSetMenuHook(std::function<int(const juce::PopupMenu&)> hook){pw::pwMenuHook=std::move(hook);}
 void pwSetFile(juce::AudioProcessor* p,const juce::String& path){if(auto* d=dynamic_cast<pw::Processor*>(p))d->setFile(path);}
-
-
+void pwSetDefaultPreset(const juce::String& path){pw::pwDefaultPreset=path;}
+// op: "slot" reads, "assign" sets (value = slot), "cc" reads, "learn" arms, "find" gives
+// the index of the first control that is (value 1) or isn't (value 0) hidden.
+int pwMapping(juce::AudioProcessor* p,const juce::String& op,int k,int value){
+    auto* d=dynamic_cast<pw::Processor*>(p);if(!d)return -2;
+    if(op=="slot")return d->automationSlot(k);
+    if(op=="assign")return d->setAutomationSlot(k,value)?1:0;
+    if(op=="cc")return d->midiCC(k);
+    if(op=="learn"){d->learnMidi(k);return d->learningControl();}
+    if(op=="find")for(int i=k;i<int(d->eng->controls.size());i++)if(d->eng->controls[size_t(i)].hidden==(value!=0))return i;
+    return -1;
+}
+float pwControl(juce::AudioProcessor* p,int k,float set){
+    auto* d=dynamic_cast<pw::Processor*>(p);if(!d)return -1;
+    auto* q=d->eng->controls[size_t(k)].parameter;
+    if(set>=0)q->setValueNotifyingHost(set);
+    return q->getValue();
+}
+void pwRenameMacro(juce::AudioProcessor* p,int k,const juce::String& name){if(auto* d=dynamic_cast<pw::Processor*>(p))d->renameMacro(k,name);}
