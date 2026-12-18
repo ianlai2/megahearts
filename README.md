@@ -4,7 +4,6 @@ Ten original Windows VST3 audio plugins, written in C++ with JUCE. The suite shi
 
 Each plugin is an independent implementation. Its controls and behaviour were modelled on publicly documented features and on measurements of the plugin's response in a test host. No third-party code, binaries, presets, impulse responses, wavetables, artwork or branding are included.
 
-**This project is not affiliated with, endorsed by, or sponsored by Kilohearts AB.** Product names below are trademarks of their owners and appear only to describe what each plugin was compared against.
 
 ## The plugins
 
