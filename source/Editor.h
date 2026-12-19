@@ -68,6 +68,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(dev.id==5||dev.id==6||dev.id==9)
             std::stable_sort(order.begin(),order.end(),[this](int a,int b){return pageRank(pages[a])<pageRank(pages[b]);});
         nav.setModel(this);nav.setRowHeight(30);nav.setColour(ListBox::backgroundColourId,Colour(0xff161b21));
+        nav.getVerticalScrollBar().setColour(ScrollBar::thumbColourId,accent.withAlpha(.6f));
         nav.setBounds(12,109,162,536);addAndMakeVisible(nav);
         nav.updateContent();choose(dev.page<0?order[0]:dev.page);
         levels.fill(-100);sideLevels.fill(-110);
@@ -124,6 +125,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     // Owned by mh-vqa-rack: Divide and Relay lane buttons, slots and modulation.
     #include "EditorSlots.h"
     #include "EditorModulation.h"
+    #include "EditorFilters.h"
     // Sources first, then lanes or bands, mixing, macros, modulators and automation.
     // Groups that are not listed (lanes, bands) keep their own order in the middle.
     static int pageRank(const S& page){
@@ -150,6 +152,14 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     bool split()const{return isEQ()&&!equaliser().linked();}   // channels are edited separately
     int field(int j,Equalizer::Field f)const{return Equalizer::ctl(j,f);}
     float bandFreq(int j)const{return float(dev.id==0?Equalizer::thirdOctave(j):Equalizer::bandHz(e.p(field(j,Equalizer::Freq)),e.p(Equalizer::Offset)));}
+    // Text fields show their text in the middle of the box, not at its top.
+    bool fieldsCentred=false;
+    static void centreFields(Component& parent){
+        for(auto* child:parent.getChildren()){
+            if(auto* t=dynamic_cast<TextEditor*>(child))t->setJustification(Justification::centredLeft);
+            else centreFields(*child);
+        }
+    }
     void remember(){record(dev.snapshot());}
     void record(ValueTree before){
         if(back.size()>=50)back.erase(back.begin());
@@ -189,10 +199,15 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             else self->hint=f.withFileExtension(".pwp").replaceWithText(self->dev.snapshot().toXmlString())?"Saved "+f.getFileName():"Unable to save patch";
         });
     }
+    // Divide and Relay: the host list has reserved "Unused" parameters and both wheels twice,
+    // as the references do. The editor leaves out the reserved ones and the second pair.
+    bool spare(const Engine::Control& c)const{
+        return isRack()&&(c.label.startsWith("Unused")||c.hostName.startsWith("MIDI > "));
+    }
     void choose(int index){
         dev.page=jlimit(0,pages.size()-1,index);
         current.clear();
-        for(int k=0;k<int(e.controls.size());k++)if(e.controls[k].group==pages[dev.page])current.push_back(k);
+        for(int k=0;k<int(e.controls.size());k++)if(e.controls[k].group==pages[dev.page]&&!spare(e.controls[k]))current.push_back(k);
 #if defined(PW_ORBIT_INPUT)
         if(dev.id==6)orbitMouse.filter(*this);
 #endif
@@ -202,7 +217,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         nav.selectRow(row);nav.scrollToEnsureRowIsOnscreen(row);repaint();
     }
     int getNumRows()override{return pages.size();}
-    void selectedRowsChanged(int row)override{if(isPositiveAndBelow(row,int(order.size()))&&dev.page!=order[size_t(row)])choose(order[size_t(row)]);}
+    void selectedRowsChanged(int row)override{if(isPositiveAndBelow(row,int(order.size()))&&dev.page!=order[size_t(row)]){if(filterList)filterList->setVisible(false);choose(order[size_t(row)]);}}
     void text(Graphics& g,S str,Rectangle<int> r,float size,Colour col,int align=Justification::centredLeft,bool bold=false){
         g.setColour(col);g.setFont(Font(FontOptions(size,bold?Font::bold:Font::plain)));
         g.drawFittedText(str,r,align,1,.78f);
@@ -216,6 +231,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     void timerCallback()override{
         rackTick();
         refreshPresetUI();
+        if(patches&&!fieldsCentred){centreFields(*patches);fieldsCentred=true;}   // the browser is made when first opened
         int w=dev.head.load();
         for(int j=0;j<N;j++)scratch[j]=dev.audio[(w+j)%N].load(std::memory_order_relaxed);
         analyse(levels);
@@ -277,10 +293,11 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     }
     float hz(float frac)const{return viewLo*std::pow(viewHi/viewLo,frac);}
     float norm(float freq)const{return std::log(freq/viewLo)/std::log(viewHi/viewLo);}
-    float xAt(float freq)const{return plot.getX()+14+norm(freq)*(plot.getWidth()-28);}
+    int graphWidth()const{return plot.getWidth()-(isEQ()?54:28);}   // the EQs keep the gain labels clear
+    float xAt(float freq)const{return plot.getX()+14+norm(freq)*graphWidth();}
     float dbPixels()const{return (dev.id==0?4.65f:2.8f)*viewZoom;}
     float yAt(float db)const{return plot.getCentreY()-(db-viewDb)*dbPixels();}
-    float fracAt(int x)const{return jlimit(0.f,1.f,(x-plot.getX()-14)/float(plot.getWidth()-28));}
+    float fracAt(int x)const{return jlimit(0.f,1.f,(x-plot.getX()-14)/float(graphWidth()));}
     float dbAt(int y)const{return viewDb+(plot.getCentreY()-y)/dbPixels();}
     // The frequency labels (bottom) and gain labels (right) are the axes: drag to pan,
     // scroll to zoom at the pointer, double-click to reset. Middle-drag pans both.
@@ -293,7 +310,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         span=jlimit(4.f,1000.f,span);lo=jlimit(20.f,20000.f/span,lo);viewLo=lo;viewHi=lo*span;
     }
     void dragAxis(Point<int> p){
-        if(axisDrag&1)showRange(axisStart[0]*std::pow(axisStart[1]/axisStart[0],-float(p.x-downAt.x)/float(plot.getWidth()-28)),axisStart[1]/axisStart[0]);
+        if(axisDrag&1)showRange(axisStart[0]*std::pow(axisStart[1]/axisStart[0],-float(p.x-downAt.x)/float(graphWidth())),axisStart[1]/axisStart[0]);
         if(axisDrag&2)viewDb=jlimit(-30.f,30.f,axisStart[2]+float(p.y-downAt.y)/dbPixels());
         repaint();
     }
@@ -466,6 +483,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
                 if(on)r+=1.5f;
                 g.setColour(on?(which&&split()?Colour(0xffffbd70):accent):dark);g.fillEllipse(x-r,y-r,2*r,2*r);
                 g.setColour((dev.id==8?equaliser().channelOf(j)==2:which&&split())?Colour(0xffffbd70):accent);
+                if(dev.id==8&&e.p(field(j,Equalizer::Enabled))<.5f)g.setColour(muted);
                 g.drawEllipse(x-r,y-r,2*r,2*r,1.8f);
                 if(dev.id==8)text(g,S(j+1),{int(x)-13,int(y)-26,26,18},12,fg,Justification::centred);
             }
@@ -480,7 +498,8 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             double scale=std::max(.01,std::max(delay(e.p(1)),delay(20)));
             line([&](float f){return bottom-21-delay(f)*145./scale;},accent,2,true);
             g.setColour(accent);g.drawVerticalLine(int(xAt(e.p(1))),float(plot.getY()),float(bottom-20));
-            text(g,"GROUP DELAY    "+S(delay(e.p(1)),2)+" ms at centre",plot.reduced(14,6).removeFromTop(22),13,fg);
+            text(g,"GROUP DELAY    "+S(delay(e.p(1)),2)+" ms at centre",plot.reduced(14,6).removeFromTop(22),13,fg,
+                xAt(e.p(1))<plot.getX()+260?Justification::centredRight:Justification::centredLeft);   // away from the line
         }
     }
     Rectangle<int> cell(int slot)const{
@@ -620,7 +639,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     void dragGroup(const MouseEvent& ev){
         float fine=ev.mods.isShiftDown()?.1f:1.f;
         float ddb=(dbAt(ev.y)-dbAt(downAt.y))*fine;
-        float octaves=float(ev.x-downAt.x)/float(plot.getWidth()-28)*std::log2(viewHi/viewLo)*fine;
+        float octaves=float(ev.x-downAt.x)/float(graphWidth())*std::log2(viewHi/viewLo)*fine;
         for(size_t i=0;i<sel.size()&&i<grab.size();i++){
             auto& g0=grab[i];int j=sel[i];
             if(dev.id==0){set(gainControl(j),g0[1]+ddb);continue;}
@@ -730,11 +749,11 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             [self=Component::SafePointer<Panel>(this),done](int id){if(self)done(id);});
     }
     // Right-click menu on a control: type a value, or reset it to its default.
-    void controlMenu(int k,Point<int> screen){
+    void controlMenu(int k,Point<int> screen,bool typed=true){
         auto& c=e.controls[k];
         PopupMenu menu;
         menu.addSectionHeader(dev.controlName(k)+"  "+display(k));
-        menu.addItem(1,"Enter value...");
+        if(typed)menu.addItem(1,"Enter value...");
         menu.addItem(2,"Reset to default");
         if(dev.macro(k))menu.addItem(3,"Rename...");
         appendModulationMenu(menu,k);
@@ -747,15 +766,16 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             if(id==2){remember();set(k,e.controls[k].initial);}
         });
     }
-    void beginEntry(int k){
+    void beginEntry(int k,Rectangle<int> box={}){
+        if(box.isEmpty()&&filterList&&filterList->isVisible())box=filterList->entryBounds(k);
         int slot=-1;
         for(int i=0;i<int(current.size());i++)if(current[i]==k)slot=i;
-        if(slot<0)return;
-        auto r=cell(slot);bool small=r.getHeight()<150;
+        if(slot<0&&box.isEmpty())return;
+        auto r=slot<0?box:cell(slot);bool small=r.getHeight()<150;
         entry=std::make_unique<TextEditor>();entryFor=k;
-        entry->setBounds(r.withTop(r.getBottom()-(small?36:60)).reduced(10,4));
+        entry->setBounds(box.isEmpty()?r.withTop(r.getBottom()-(small?36:60)).reduced(10,4):box);
         entry->setJustification(Justification::centred);
-        entry->setFont(Font(FontOptions(small?15.f:18.f)));
+        entry->setFont(Font(FontOptions(small||!box.isEmpty()?15.f:18.f)));
         entry->setColour(TextEditor::backgroundColourId,dark);entry->setColour(TextEditor::textColourId,fg);
         entry->setColour(TextEditor::outlineColourId,accent);entry->setColour(TextEditor::focusedOutlineColourId,accent);
         entry->setText(display(k),false);entry->selectAll();
@@ -895,6 +915,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(mods.isCommandDown()&&!mods.isShiftDown()&&code=='Z'){travel(back,forward);hint="Undo";repaint();return true;}
         if(mods.isCommandDown()&&(code=='Y'||(mods.isShiftDown()&&code=='Z'))){travel(forward,back);hint="Redo";repaint();return true;}
         if(isEQ()&&(key.isKeyCode(KeyPress::deleteKey)||key.isKeyCode(KeyPress::backspaceKey))&&!sel.empty()){deleteSelected();return true;}
+        if(filterList&&filterList->isVisible()&&key.isKeyCode(KeyPress::escapeKey)){filterList->setVisible(false);return true;}
         if(isEQ()&&key.isKeyCode(KeyPress::escapeKey)&&!sel.empty()){sel.clear();repaint();return true;}
         if(isEQ()&&key.isKeyCode(KeyPress::tabKey)&&split()){
             which^=1;deleteStage=0;if(channel)channel->setButtonText(which?"Edit B":"Edit A");
@@ -929,10 +950,16 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             remember();set(link,e.p(link)>.5f?0.f:1.f);repaint();
         }else if((axisAt(ev.getPosition())&&!ev.mods.isPopupMenu())||(isEQ()&&plot.contains(ev.getPosition())&&ev.mods.isMiddleButtonDown())){
             axisDrag=ev.mods.isMiddleButtonDown()?3:axisAt(ev.getPosition());downAt=ev.getPosition();axisStart={viewLo,viewHi,viewDb};
-        }else if(plot.contains(ev.getPosition())&&isEQ()&&ev.mods.isPopupMenu()&&dev.id==8){
-            int j=handleAt(ev.getPosition());
-            if(j>=0){remember();set(field(j,Equalizer::Shape),0);sel.clear();}
-            else analyzerMenu(ev.getScreenPosition());
+        }else if(plot.contains(ev.getPosition())&&isEQ()&&ev.mods.isPopupMenu()){
+            // On a handle: Vertex opens the filter list, Contour a field to type the gain.
+            const int j=sculpt||pencil?-1:handleAt(ev.getPosition());
+            if(j<0)analyzerMenu(ev.getScreenPosition());
+            else if(dev.id==8){sel={j};choose(1+j);openFilters(j);}
+            else{
+                sel={j};const auto h=handle(j).roundToInt();
+                beginEntry(gainControl(j),Rectangle<int>(h.x-46,h.y<plot.getCentreY()?h.y+12:h.y-40,92,28).constrainedWithin(plot.reduced(4)));
+                hint="Gain at "+e.controls[size_t(gainControl(j))].label;repaint();
+            }
         }else if(plot.contains(ev.getPosition())&&ev.mods.isPopupMenu()&&analyzerShown())analyzerMenu(ev.getScreenPosition());
         else if(plot.contains(ev.getPosition())&&isEQ()&&!ev.mods.isPopupMenu())graphDown(ev);
         else if(plot.contains(ev.getPosition())&&dev.id==2){remember();band=0;mouseDrag(ev);}

@@ -95,13 +95,13 @@ void paintModulation(Graphics& g){
             const auto& id=r.routeIds[n];const int src=int(e.p(id.source));
             const bool on=e.p(id.on)>.5f,mine=modArmed==0||src==modArmed;
             const float amount=e.p(id.amount)*.01f;
-            if(on){live+=amount*r.sourceNow(src);any=true;}
+            if(on){live+=amount*modCurved(r.sourceNow(src),e.p(id.curve)*.01f);any=true;}
             Path arc;arc.addCentredArc(x,y,radius,radius,0,a+(b-a)*v,a+(b-a)*jlimit(0.f,1.f,v+amount),true);
             g.setColour((on?fg:muted).withAlpha(mine?.85f:.28f));
             g.strokePath(arc,PathStrokeType(2.f,PathStrokeType::curved,PathStrokeType::rounded));
             if(modArmed&&src==modArmed)text(g,modAmount(n),box.withTrimmedTop(small?28:46).withHeight(16),12,fg,Justification::centred,true);
         }
-        // Estimate from source level and depth; curve and bounds are applied in the engine.
+        // Estimate from source level, depth and curve; bounds are applied in the engine.
         if(any){const float t=a+(b-a)*jlimit(0.f,1.f,live);g.setColour(accent);g.fillEllipse(x+std::sin(t)*radius-2.6f,y-std::cos(t)*radius-2.6f,5.2f,5.2f);}
     }
     if(modChipDrag&&modMoved){
@@ -204,9 +204,11 @@ void triggerMenu(int m,Point<int> screen){
         repaint();
     });
 }
+// Route curve c (-1..1), as measured on Snap Heap: sign(s) * |s|^(2^(-3c)).
+static float modCurved(float s,float c){return std::copysign(std::pow(std::abs(s),std::exp2(-3.f*c)),s);}
 static float modRanged(float v,int range,bool lfoSource){ // v: LFO -1..1, envelope 0..1
     const float uni=lfoSource?.5f+.5f*v:v;
-    return range==1?2*uni-1:range==2?-uni:uni;
+    return range==1?2*uni-1:range==2?1-uni:uni; // measured on Snap Heap
 }
 float modShape(int m,float t)const{ // t 0..1 across the display
     if(m<2){

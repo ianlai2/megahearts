@@ -1,6 +1,6 @@
 # Ableton QA (mh-ableton-qa): INTERIM, NOT DONE
 
-Status 2026-12-18 14:20. **A first check inside Ableton Live 12.4.17 is done, for nine of the ten pairs.** It used the 13:27 build. Round 5 below comes from an offline VST3 host (pedalboard 0.9.26) and the 14:09 build. Relay is the first pair to pass my offline checks; no pair is finished.
+Status 2026-12-18 22:44. **A first check inside Ableton Live 12.4.17 is done, for nine of the ten pairs.** It used the 13:27 build. Rounds 5 to 7 below come from an offline VST3 host (pedalboard 0.9.26); round 7 is the current one and uses the 22:31 build. Relay passes every offline check I run on it; no pair is confirmed in Live on a current build.
 
 ## Check in Ableton Live (13:27 build)
 
@@ -25,6 +25,67 @@ Setting A: Divide Split 2 = 0.45, Main Gain = 0.6, Main Mix = 0.7; Drift Amount 
 
 **Live and the offline host agree.** The same input and settings were run in both. For every pair the ours-against-reference residual in Live is the same as offline (within 0.1 dB, except Imprint, 2 to 11 dB apart but always below -130). Divide, Drift, Contour, Relay and Vertex give sample-identical files in both hosts, on both sides, at 44.1 and 96 kHz. So the offline tables are a fair stand-in for Live on effect pairs. Small host differences: our Fold (-108 dBFS or lower) and Imprint (-127 or lower), kHs Shaper Table (-104.5 at 96 kHz), and kHs Filter Table (-52 at 96 kHz, cause unknown; at 44.1 kHz it is identical).
 
+
+## Round 7 (22:31 build, offline host, not Live)
+
+| Pair | Build | Params ours/ref | Name/default/text mismatches | Latency ours/ref | Audible settings passing | Worst residual dBFS per rate (44.1 / 48 / 96) | Worst input | Audio | Overall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Contour / Carve EQ | 12-18 22:32 713dc5786de7 | 5/5 | 0/0/0 | 0/0 | 9/9 | -144.5 / -150.5 / -144.5 | drums (default) | flat only | FAIL (shaped curves) |
+| Divide / Multipass | 12-18 22:32 ac290d66f359 | 180/180 | 0/0/0 | 0/0 | 31/32 | -119.3 / -119.9 / -120.4 | drums (rand9) | FAIL | FAIL |
+| Drift / Disperser | 12-18 22:32 4550caf750ca | 6/6 | 0/0/0 | 0/0 | 20/20 | -132.4 / -131.4 / -131.4 | pink (amount=1.0) | PASS | PASS |
+| Ember / Faturator | 12-18 22:32 1decdf89f5e9 | 7/7 | 0/0/0 | 38/38 | 24/25 | -104.2 / -102.5 / -95.3 | pink (rand0) | FAIL | FAIL |
+| Fold / kHs Shaper Table | 12-18 22:32 b4ff5b5e529f | 10/10 | 0/0/0 | 3/3 | 4/23 | -77.6 / -80.9 / -75.5 | drums (rand4) | FAIL | FAIL |
+| Imprint / kHs Convolver | 12-18 22:32 ffda7bc18506 | 9/9 | 0/0/0 | 64/64 | 18/20 | -81.9 / -82.1 / -81.0 | pink (rand6) | FAIL | FAIL |
+| Orbit / Phase Plant | 12-18 22:32 33346993e0cb | 95/95 | 0/0/0 | 0/0 | 1/1 | exact / exact / exact | midi (default) | silent at default; see sound test | NOT PROVEN |
+| Prism / kHs Filter Table | 12-18 22:32 ea784ce49182 | 7/7 | 0/0/0 | 0/0 | 2/23 | -29.1 / -28.4 / -18.4 | drums (rand4) | FAIL | FAIL |
+| Relay / Snap Heap | 12-18 22:32 ef8183b5b2c7 | 175/175 | 0/0/0 | 0/0 | 19/19 | -138.5 / -138.5 / -138.5 | drums (rand0) | PASS | PASS |
+| Vertex / Slice EQ | 12-18 22:32 8dbd7f7c9d4c | 199/199 | 0/0/0 | 15/15 | 15/15 | -126.4 / -126.4 / -126.4 | pink (rand11) | PASS | PASS |
+
+The table covers settled sound only ("PASS" there says nothing about moving controls). Block size 512.
+
+**Start of playback and moving controls.** Start: one control set before the first block; worst residual in dBFS at blocks of 64 / 100 / 512, Bypass left out. Jumps: audible changes passing.
+
+| Pair | Start 64 / 100 / 512 | Start | Jumps at 64 | Jumps at 512 | What still fails |
+| --- | --- | --- | --- | --- | --- |
+| Divide | -132.4 / -132.4 / -130.5 | PASS | 46/46 | 46/46 | nothing |
+| Relay | -144.5 / -138.5 / -136.5 | PASS | 30/30 | 30/30 | nothing |
+| Drift | -138.5 / -4.1 / 0.0 | FAIL | 7/7 | 6/7 | start: Frequency, Pinch; Frequency jump to maximum (-114.0) |
+| Imprint | -126.4 / -6.0 / -2.1 | FAIL | 7/7 | 7/7 | start: Feedback, Tone, Delay Time |
+| Ember | -134.9 / -21.3 / -107.3 | FAIL | 9/11 | 9/11 | start: Color at 100, Drive at 512; jumps: Color to maximum at 64 (-1.1), Drive (-100 to -105) |
+| Fold | -111.8 / -4.7 / +0.5 | FAIL | 14/16 | 14/16 | start: Drive, Frame, Mix, Bias, Smooth; Phase jumps (-93.9) |
+| Contour (flat) | -120.4 / +10.5 / +14.3 | FAIL | 1/3 | 1/3 | start: Gain; EQ Mode jump (-82.6), Gain jump to +30 dB (-108.4) |
+| Vertex (no filters on) | -120.4 / +8.1 / +14.1 | FAIL | 2/5 | 2/5 | start: Gain; EQ Mode and Gain jumps |
+| Prism | -42.1 / -13.7 / -11.2 | FAIL | 0/11 | 0/11 | every jump, but they now settle at the static error (about -45 to -52) instead of -7 |
+| Orbit | not tested | - | not tested | not tested | silent at default |
+
+**Extra tests**
+
+| Test | Result |
+| --- | --- |
+| Divide main and five aux outputs, 15 settings at 44.1/48/96 kHz | PASS 45/45, worst -147.0 |
+| Vertex with filters on, 27 random cases (same as round 6) | 25/27, worst -107.8; same two misses |
+| Contour shaped curves, 36 cases through saved states | 9/36 pass, 6 of those are the flat curve; worst -101.8 (random, up to 12 dB) |
+| Orbit with sound: sine, saw, pulse | PASS, worst -122.9 |
+| Orbit with sound: triangle | FAIL, -100.7 to -105.7 |
+
+Changes since the last round: Drift's settled sound passes completely (20/20). Ember went from 1/25 to 24/25 (rand0 misses, -95.3 at 96 kHz). Divide's rand9 (-119.3), Fold (4/23), Prism (2/23) and Imprint (18/20) are unchanged. Contour's shaped curves, untested before, are close but miss the bar.
+
+## Round 6 (14:22 build, offline host, not Live)
+
+Only Contour, Vertex and Drift changed, so only those three were re-run. Round 5 stands for the other seven.
+
+| Pair | Build | Params ours/ref | Name/default/text mismatches | Latency ours/ref | Audible settings passing | Worst residual dBFS per rate (44.1 / 48 / 96) | Worst input | Audio | Overall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Contour / Carve EQ | 12-18 14:21 9acca6a5bafc | 5/5 | 0/0/0 | 0/0 | 9/9 | -144.5 / -150.5 / -144.5 | drums (default) | PASS | PASS |
+| Drift / Disperser | 12-18 14:21 809fa99e3b00 | 6/6 | 0/0/0 | 0/0 | 19/20 | -119.6 / -119.4 / -120.0 | sweep (rand0) | FAIL | FAIL |
+| Vertex / Slice EQ | 12-18 14:21 e13dfa1dafb5 | 199/199 | 0/0/0 | 15/15 | 15/15 | -126.4 / -126.4 / -126.4 | pink (rand11) | PASS | PASS |
+
+- **Vertex and Contour pass the settled host-list, latency and sound checks.** Flags and step counts match too.
+- Vertex with filters switched on (27 random cases through saved states, 1 to 5 filters, three rates): latency equal in all 27, 25 pass at -120 dBFS. The misses: -110.0 (5 filters, Mix 0.58, 48 kHz) and -107.8 (4 filters with Mix, Gain and Offset, 96 kHz).
+- Contour was tested only with its flat curve. Its 31 band gains are not host controls, and the owner lists the shaped curve as unfinished.
+- Drift: Amount now has 33 steps. Sound 19 of 20 as before (rand0, -119.4 dBFS).
+- **Start of playback:** Gain at 0.8 set before the first block gives, at 64 / 100 / 512 samples, Contour -120.4 / +10.5 / +14.3 dBFS and Vertex -120.4 / +8.1 / +14.1. Drift is unchanged. So seven pairs have this fault; Divide and Relay do not, and Orbit was not tested.
+- **Control jump during playback** (same count at 64 and 512): Vertex 2 of 5 (Gain and EQ Mode fail), Contour 0 of 3 (Gain, EQ Mode), Drift 1 of 7.
 
 ## Round 5 (14:09 build, offline host, not Live)
 
@@ -112,8 +173,8 @@ Every reference effect has a MIDI (event) input. Carve EQ, Slice EQ, Snap Heap a
 
 ## Still to do
 
-1. Round 6 on the next build, which should bring new Vertex and Contour, Drift's step count and the text fix.
-2. Vertex with filters switched on, through its saved state.
+1. Round 8 on the next build (Ember changed again at 22:37).
+2. Start-of-playback and jump tests for Orbit with sound, and for Vertex and Contour with filters or shaped curves.
 3. Seen in Live: Multipass shows an "MPE" badge and Divide did not. Compare that badge on all ten pairs, and re-check the buses.
 4. In Live: automation that pushes Split 2 past Split 3 on Divide and Multipass; does Live mark the control as overridden?
 5. A final check in Live on the final build, with several settings per pair, Orbit, and 48 kHz. ABLETON-QA DONE stays unposted until then.

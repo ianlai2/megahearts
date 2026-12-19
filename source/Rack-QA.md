@@ -25,11 +25,10 @@ The pass mark is a peak difference of −120 dBFS or lower between our output an
 1. **Relay, parallel groups near or above full scale.** 26 of 74 routing cases miss the mark, at −112.5 to −118.5 dBFS. In the cases sampled, the output peaks at 2.7 to 4.0 (+9 to +12 dBFS), where one step of a 32-bit float is already about −132 dBFS and rounding adds up over seven lanes. The remaining cause is the last-bit rounding of the reference's own sine and exponential functions. We match its formula; 247 of 600 measured lane gains are bit-identical and the worst relative error is 3.6e-7. The Windows runtime functions do not reproduce it either. With the same layouts at lower gains, all 74 pass.
 2. **Effects in a muted lane are not compared.** We could not build a reference state that contains a Snapin, so we do not know whether Multipass and Snap Heap keep a muted lane's effects running. Ours do, so no stale echo plays when you unmute.
 3. **Slot effects are our own algorithms** and are not comparable with Snapins.
-4. **Parameters without a function in ours:** the MIDI wheels, pitch tracking, unused MIDI entries and the auxiliary part of Main + Aux. LFO and envelope output was not compared, because the reference has nothing to modulate without an assignment.
+4. **Parameters without a function in ours:** the MIDI wheels, pitch tracking, unused MIDI entries and the sidechain input. LFO and envelope output was not compared, because the reference has nothing to modulate without an assignment.
 5. **Tail length.** Divide goes silent one sub-block later than Multipass in three of six impulse tests (44.1 kHz at both block sizes, 48 kHz at 100 samples). What remains there is below −123 dBFS.
 6. **VST3 parameter IDs** (the hidden numbers a host stores) differ from the reference, so automation written for one plugin does not carry over to the other.
-7. **First block after loading a project.** Snap Heap starts at the loaded values. Ours moves from the default values to the loaded ones during the first host block, because the engine does not yet tell the rack that a state was loaded (requested from the suite owner).
-8. **Bypass fade.** Snap Heap switches to bypass 64 samples after the change. Bypass belongs to the shared suite code and was not compared here.
+7. **Bypass fade.** Snap Heap switches to bypass 64 samples after the change. Bypass belongs to the shared suite code and was not compared here.
 
 ## Rules measured on the references
 
@@ -37,9 +36,11 @@ The pass mark is a peak difference of −120 dBFS or lower between our output an
 
 **Splits.** The frequency is `exp(v × (ln 12000 − ln 60) + ln 60)` in single precision. Using the exact value instead left −117 to −119.6 dBFS at high splits. With this form, noise tests at five split positions and all three rates give −135 to −138.5 dBFS. This also closes the earlier −115 dBFS finding on drums and pink noise at 96 kHz.
 
-**Split clamp.** Active neighbouring splits stay at least 0.014 apart in normalised units. The split being moved stops; its neighbour stays.
+**Split clamp.** Active neighbouring splits stay at least 0.014 apart in normalised units. The split being moved stops; its neighbour stays. The stored value moves too, so the host reads back the stopped position and a saved project restores to it. 30 crossing sequences (three band sets, ten orders) match in stored value, shown text and audio (`work/srqa_cross.py`, `work/srqa_stored.py`, worst −120.8 dBFS).
 
-**Moving controls.** The normalised value moves in a straight line across one whole host block, whatever its length. The block is cut into `ceil(N / 64)` nearly equal segments. Coefficients are calculated at the segment ends and interpolated in between. This also applies to the splits. Mute and solo fade over one segment. Output Mode and Pre solo switch at once. The first segment after a reset starts at its end value.
+**Aux outputs.** Aux k carries band k after its gain, pan, mute and solo, before Post and the main controls. Aux Only removes the wet part from the main output and keeps the dry part of Main Mix. Pre solo replaces the wet part in every Output Mode. 30 of 30 cases pass at three rates (`work/srqa_aux2.py`, which needs the small host in `work/srqa-host`). Audio on the sidechain input changes nothing in Multipass at default, and nothing in ours.
+
+**Moving controls.** The normalised value moves in a straight line across one whole host block, whatever its length. The block is cut into `ceil(N / 64)` nearly equal segments. Coefficients are calculated at the segment ends and interpolated in between. This also applies to the splits. Mute and solo fade over one segment. Output Mode and Pre solo switch at once. After a project load, the controls start at the loaded values. The first segment after a reset starts at its end value.
 
 **Tail sleep.** After two segments in a row with input and output below 2^-20, the output is exactly zero until the input is non-zero again.
 

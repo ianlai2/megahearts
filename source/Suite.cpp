@@ -260,6 +260,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     const S getProgramName(int)override{return "Current";}
     void changeProgramName(int,const S&)override{}
     void prepareToPlay(double sr,int n)override{
+        eng->offline=isNonRealtime();
         rate=sr;eng->viewRate.store(sr);eng->prepare(sr,std::max(n,1));setLatencySamples(eng->latency());
         bypassDelay.setSize(2,std::max(64,eng->latency()+1));   // room for a latency that changes later
         bypassDelay.setSize(2,eng->latency()+1,false,false,true);bypassDelay.clear();bypassPos=0;
@@ -350,6 +351,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     }
     void releaseResources()override{}
     void run(Buffer& whole,MidiBuffer& midi,bool bypass){
+        eng->offline=isNonRealtime();
         ScopedNoDenormals guard;
         controllers(midi);
         int n=whole.getNumSamples();
@@ -386,6 +388,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     ValueTree snapshot(){
         auto v=state.copyState();
         v.setProperty("sourceWav",fileName(),nullptr);
+        if(id==0)v.setProperty("bandRange",eng->controls[size_t(Equalizer::cell(0,0))].hi,nullptr);
         if(!hidden.empty()){
             ValueTree h("HIDDEN");int k=0;
             for(auto& c:eng->controls){
@@ -440,10 +443,14 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         eng->stateLoading();   // nothing below returns before stateLoaded()
         state.replaceState(copy);
         k=0;
+        // Contour's band gains are saved as 0..1 over +/-bandRange dB. Patches without that
+        // property are from when the range was +/-30 dB: keep their gains in dB.
+        const float oldRange=float(v.getProperty("bandRange",30.f));
         for(auto& c:eng->controls){
             if(c.hidden){
                 auto saved=h.getChildWithProperty("id",paramID(c,k));
                 float norm=saved.isValid()?float(saved["value"]):c.parameter->getDefaultValue();
+                if(id==0&&k>=Equalizer::cell(0,0)&&k<=Equalizer::cell(1,30))norm=.5f+(norm-.5f)*(oldRange/c.hi);
                 c.parameter->setValueNotifyingHost(std::isfinite(norm)?jlimit(0.f,1.f,norm):c.parameter->getDefaultValue());
             }
             ++k;

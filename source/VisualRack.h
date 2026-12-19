@@ -215,7 +215,7 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
         label(g,"OUT   "+text(r.master),506,9,112,18,muted,12.f,right);
         label(g,"MIX   "+text(r.blendId),625,9,96,18,accent,12.f,right);
         const juce::Colour wire = accent.withAlpha(.7f);
-        constexpr float mid = 94.f;
+        constexpr float mid = 91.f;   // stacked lanes end above the link chips (y 149)
         dot(g,18,mid,3.5f,accent);
         dot(g,722,mid,3.5f,accent);
         int start = 0;
@@ -226,7 +226,7 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
             // carries signal. Dim boxes mark the dry lanes.
             float dx = 696.f/groups;
             float x = 26.f + dx*stage;
-            float h = std::min(98.f,120.f/size);
+            float h = std::min(98.f,116.f/size);
             int w = int(dx)-24;
             int bx = juce::roundToInt(x)+12;
             line(g,x-8,mid,x,mid,wire,1.5f);
@@ -297,7 +297,7 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
         if (n != 0) line(g,float(x),165,float(x),193,grid);
         Str name = bands ? (n == 0 ? Str("PRE") : n == 6 ? Str("POST") : "B"+Str(n))
                          : "L"+Str(n+1);
-        if (laneButtons) label(g,name,x+3,162,32,16,focus ? white : c,12.f,centre,true);
+        if (laneButtons) label(g,name,x+3,164,32,16,focus ? white : c,12.f,centre,true);
         else label(g,name+"   "+state(n),x,161,100,16,focus ? white : c,12.f,centre,true);
         const auto& lane = r.lanes[n];
         // Gain, then pan when off centre, both as the knobs print them.
@@ -306,7 +306,7 @@ inline void rack(juce::Graphics& g, int id, const Engine& e, juce::Colour accent
         if (!enabled(n)) info = (laneButtons ? state(n)+"  " : Str())+Str(effects[n])+" FX";
         else if (bands && n > 0 && n < 6 && e.p(lane.postId) < 1.f)
             info = "Post "+text(lane.postId);
-        label(g,info,x+2,177,96,16,muted,info.length() > 12 ? 11.f : 12.f,centre);
+        label(g,info,x+2,178,96,16,muted,info.length() > 12 ? 11.f : 12.f,centre);
         // One bar per loaded effect, filled to its Mix.
         for (int j = 0; j < effects[n]; ++j) {
             const float w = 76.f/float(std::max(3,effects[n])), a = float(x+12)+w*float(j);

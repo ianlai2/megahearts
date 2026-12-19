@@ -339,18 +339,25 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             foot(x,338,wave==4?"Example sequence":"2 cycles",wave==4?S():"Phase   "+txt(b+3));
         }
     } else if(page==15) {
+        const auto route=o.laneRouting(p);
         title(18,704,"LANE MIXER","Gain   /   Send");
+        label(g,"Click a mode to set the poly lanes",215,6,310,24,muted,13,centre);
         for(int i=0;i<3;++i) {
             int y=57+49*i, idx=o.lane[i];
             bool solo=p(o.solo[i])>.5f, mute=p(o.mute[i])>.5f || opt(idx+8)=="Mute";
-            auto ink=mute?muted:accent;
-            label(g,"LANE "+S(i+1),18,y-10,74,20,white);
-            label(g,mute?"MUTED":solo?"SOLO":"ON",100,y-10,66,20,ink);
+            const bool poly=i<route.perVoice;
+            const auto ink=route.run[i]?accent:muted;
+            label(g,"LANE "+S(i+1),18,y-10,59,20,white);
+            g.setColour(poly?accent.withAlpha(.18f):grid);
+            g.fillRoundedRectangle(82.f,float(y-13),84.f,26.f,4.f);
+            label(g,poly?"POLY":"SHARED",82,y-12,84,24,poly?accent:white,13,centre);
+            label(g,mute?"MUTED":solo?"SOLO":!route.run[i]?"OFF":!route.input[i]?"THRU":"ON",
+                  176,y-10,61,20,ink,13,centre);
             const float amp=hosttext::gainAmp(p(o.laneGain[i]));
             float db=amp>0?Orbit::clip(20*std::log10(amp),-96,10):-96.f;
-            line(g,176,float(y),531,float(y),grid,6);
-            if(db>-96) line(g,176,float(y),176+(db+96)*355/106,float(y),ink,5);
-            line(g,498,y-8.f,498,y+8.f,white);
+            line(g,248,float(y),531,float(y),grid,6);
+            if(db>-96)line(g,248,float(y),248+(db+96)*283/106,float(y),ink,5);
+            line(g,504,y-8.f,504,y+8.f,white);
             label(g,txt(o.laneGain[i]),536,y-10,80,20,ink,13,right);
             label(g,opt(idx+8),625,y-10,97,20,white,13,right);
         }
@@ -564,6 +571,18 @@ struct OrbitMouse {
         const auto& o=static_cast<const Orbit&>(p.e);
         const int page=orbitLayout(o,p.dev.page),i=orbitGenerator(page);
         int x=ev.x-p.plot.getX(),y=ev.y-p.plot.getY();
+        if(page==15&&x>=82&&x<166&&y>=44){
+            const int row=(y-44)/49;
+            if(row>=3||(y-44)%49>=26)return false;
+            if(ev.mods.isPopupMenu())p.controlMenu(o.polyLanes,ev.getScreenPosition());
+            else {
+                p.remember();
+                p.set(o.polyLanes,o.p(o.polyLanes)>row?float(row):float(row+1));
+                p.hint="Poly lanes process each voice. Shared lanes process the sum.";
+                p.repaint();
+            }
+            return true;
+        }
         if(page>=7&&page<=9&&y>=5&&y<32){
             if(ev.mods.isPopupMenu())module(p,o,page-7,x<370?0:4,ev.getScreenPosition());
             else laneDrag=x<370?0:1;

@@ -96,6 +96,21 @@ int main()
         check(tree(save(*a)).isEquivalentTo(tree(save(*b))), String(pwDeviceName(id)) + ": full state (hidden controls included) identical after restore");
     }
 
+    {   // Contour patches from when the band range was +/-30 dB keep their gains in dB
+        auto a = fresh(0);
+        auto v = tree(save(*a));
+        auto h = v.getChildWithName("HIDDEN");
+        const int first = h.getNumChildren() - 62;   // the 2 x 31 band gains come last
+        h.getChild(first).setProperty("value", .6f, nullptr);       // +6 dB
+        h.getChild(first + 1).setProperty("value", .1f, nullptr);   // -24 dB, now limited to -16
+        check(v.hasProperty("bandRange"), "Contour: state names its band range");
+        v.removeProperty("bandRange", nullptr);
+        auto bb = bytes(v); a->setStateInformation(bb.getData(), int(bb.getSize()));
+        auto g = tree(save(*a)).getChildWithName("HIDDEN");
+        const float six = float(g.getChild(first)["value"]), low = float(g.getChild(first + 1)["value"]);
+        check(std::abs(six - .6875f) < 1e-4f && low == 0.f, "Contour: old +/-30 dB patch keeps +6 dB (" + String(six, 4) + ") and limits -24 dB (" + String(low, 4) + ")");
+    }
+
     const int relay = 9;
     auto a = fresh(relay);
     int gain = findParam(*a, [](const String& n) { auto l = n.toLowerCase(); return l.contains("lane 1") && l.contains("gain"); });

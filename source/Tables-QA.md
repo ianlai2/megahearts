@@ -8,7 +8,7 @@ Scope: `Tables.h` and `VisualTables.h`. Measured on 2026-12-18 with black-box au
 | --- | --- | --- | --- |
 | Imprint / Convolver | 0 differences | 64 / 64 | 14 of 14 |
 | Fold / Shaper Table | 0 differences | 3 / 3 | 4 of 17 |
-| Prism / Filter Table | 0 differences | 0 / 0 (Linear, Original: 1882, 2048, 4096 samples at 44.1, 48, 96 kHz) | 2 of 20 |
+| Prism / Filter Table | 0 differences | 0 / 0 (Linear, Original: 1882, 2048, 3764, 4096, 7527, 8192 samples at 44.1, 48, 88.2, 96, 176.4, 192 kHz) | 2 of 20 |
 
 "0 differences" is `work/param_compare.py`: same names, order, defaults, and the same display text at 2001 points per parameter.
 
@@ -74,23 +74,43 @@ Cells show the peak residual in dBFS for impulse / sweep / pink / drums, and in 
 | cutoff 2 kHz | -90 / -63 / -81 / -73 (-68) | -88 / -63 / -78 / -71 (-67) | -83 / -62 / -68 / -61 (-58) | no |
 | cutoff max | -87 / -82 / -97 / -83 (-84) | -87 / -84 / -97 / -84 (-84) | -88 / -81 / -93 / -84 (-82) | no |
 | frame 64 | -70 / -46 / -66 / -59 (-48) | -69 / -44 / -66 / -58 (-48) | -75 / -44 / -66 / -61 (-48) | no |
-| frame 128 | -68 / -40 / -58 / -51 (-44) | -68 / -39 / -58 / -51 (-44) | -74 / -39 / -58 / -51 (-44) | no |
+| frame 128 | -68 / -40 / -58 / -51 (-44) | -68 / -39 / -58 / -51 (-44) | -74 / -39 / -58 / -51 (-43) | no |
 | frame 256 | -48 / -36 / -52 / -39 (-41) | -48 / -36 / -52 / -41 (-40) | -54 / -35 / -51 / -43 (-41) | no |
 | resonance 25% | -95 / -72 / -82 / -79 (-71) | -92 / -71 / -84 / -78 (-71) | -99 / -74 / -83 / -80 (-70) | no |
 | resonance 200% | -76 / -52 / -66 / -60 (-53) | -77 / -50 / -66 / -58 (-54) | -81 / -52 / -64 / -60 (-52) | no |
 | resonance 400% | -77 / -46 / -60 / -48 (-47) | -77 / -47 / -59 / -47 (-47) | -82 / -46 / -60 / -47 (-46) | no |
-| resonance 130% | -77 / -51 / -66 / -59 (-53) | -76 / -51 / -66 / -58 (-54) | -87 / -61 / -70 / -66 (-58) | no |
-| linear | -92 / -66 / -82 / -75 (-68) | -92 / -64 / -82 / -75 (-69) | -102 / -59 / -74 / -65 (-59) | no |
-| linear frame 128 res 200% | -89 / -61 / -78 / -71 (-63) | -90 / -62 / -81 / -74 (-67) | -91 / -53 / -67 / -59 (-52) | no |
-| original | -93 / -64 / -80 / -72 (-66) | -93 / -65 / -82 / -75 (-69) | -92 / -52 / -66 / -54 (-50) | no |
+| resonance 130% | -77 / -51 / -66 / -59 (-53) | -76 / -51 / -66 / -58 (-54) | -82 / -52 / -65 / -60 (-51) | no |
+| linear | -92 / -66 / -82 / -75 (-68) | -91 / -63 / -81 / -74 (-68) | -97 / -67 / -77 / -77 (-65) | no |
+| linear frame 128 res 200% | -89 / -61 / -78 / -71 (-63) | -89 / -60 / -78 / -72 (-64) | -94 / -60 / -76 / -72 (-63) | no |
+| original | -93 / -64 / -80 / -72 (-66) | -92 / -64 / -80 / -72 (-66) | -96 / -68 / -78 / -72 (-64) | no |
 | raw | -90 / -64 / -74 / -69 (-59) | -89 / -63 / -74 / -70 (-59) | -94 / -65 / -71 / -69 (-57) | no |
 | raw frame 128 res 25% | -90 / -61 / -70 / -73 (-56) | -88 / -61 / -70 / -70 (-56) | -93 / -62 / -68 / -72 (-54) | no |
-| mix 50% | -84 / -58 / -74 / -65 (-64) | -84 / -58 / -73 / -66 (-65) | -88 / -58 / -71 / -67 (-62) | no |
+| mix 50% | -84 / -58 / -74 / -65 (-64) | -82 / -56 / -72 / -65 (-64) | -88 / -58 / -71 / -67 (-62) | no |
 | linear mix 50% | -98 / -72 / -88 / -81 (-78) | -97 / -69 / -87 / -80 (-78) | -103 / -73 / -83 / -83 (-75) | no |
 | mix 0% | identical | identical | identical | yes |
 | bypass | identical | identical | identical | yes |
 
 Block sizes 33, 64, 100, 441, 1000 and 2048 at 48 kHz give the same residuals: Imprint -138 dBFS, Fold -126 dBFS, Prism -62 dBFS (one combined setting each, drums).
+
+## Controls that move during playback
+
+One control jumps while pink noise plays (`work/tdsp/ramp2.py`). Both plugins are compared before the jump, during it and after it. Each reference repeats its own transition exactly.
+
+| Pair | Jumps at or below -120 dBFS | Block sizes and rates tested |
+| --- | --- | --- |
+| Imprint / Convolver | 15 of 15 | 64 at 44.1, 1000 at 48, 100 at 96 kHz |
+| Fold / Shaper Table | 15 of 19 | 512 at 44.1, 1000 at 48, 100 at 96 kHz |
+| Prism / Filter Table | 0 of 14 | 64 and 512 at 44.1, 512 and 1000 at 48, 441 at 88.2, 512 at 96 kHz |
+
+The four Fold misses are settings that miss without any movement too (three with Phase, one with Bias and the DC filter off). In every Prism case the residual around the jump is about the same as that of the two settings at rest, so Prism's kernel error limits it, not the timing.
+
+Measured rules:
+
+- **Prism** reads Frame, Cutoff, Resonance and Phase on a fixed clock: every 256 samples at 44.1 and 48 kHz, 512 at 88.2 and 96, 1024 at 192. Each new kernel fades in linearly over one clock step, two steps after the reading.
+- **Fold** follows `Motion.h` for Drive, Smooth, Bias, Phase and Mix. DC Filter switches at once. Frame crossfades in 30 ms (smoothstep) and picks up the next frame only when the last fade has ended.
+- **Imprint** ramps Feedback and Mix across the host block, steps Tone once per segment, and crossfades Delay in 50 ms (smoothstep).
+
+Leaving Bypass also matches: the sound starts from silence, with the controls already settled.
 
 ## Why the rest does not null
 
@@ -101,7 +121,7 @@ Block sizes 33, 64, 100, 441, 1000 and 2048 at 48 kHz give the same residuals: I
 
 ## Not matched or not measured
 
-- **Moving parameters.** Continuous Fold and Imprint controls ramp over one host block, as measured. Fold frame changes and Imprint delay changes crossfade over one block, and Prism crossfades kernels over 512 samples. The reference's exact motion there is not identified and was not null-tested.
+- **Prism in live playback.** A live host does not wait for the design thread. If a kernel is late, its fade starts at a later clock step. All numbers here come from offline renders, which do wait.
 - **User impulse responses in Imprint.** Length, level and resampling of a loaded file follow our own rules (energy-normalised). Only the case without a file was compared with the reference.
 - **Prism latency while running.** The engine reports the right value for each phase mode, but the suite passes it to the host only when playback is prepared.
 - All results come from an offline host, not from a DAW session.

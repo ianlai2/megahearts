@@ -41,7 +41,32 @@ struct Orbit final : Engine
     int bypassId, laneGain[3], laneMix[3], pitchWheel, modWheel, masterPitch, polyphony, monoMode,
         glideOn, glideMode, glideTime, masterGain, mute[3], solo[3], bendRange, velocitySens;
     bool noRamp[controlsMax]{};
-    bool soloActive=false;
+    int polyLanes=0;
+    struct Routing {
+        int perVoice=3, output[3]{3,3,3};
+        bool input[4]{true,true,true,true}, run[3]{true,true,true};
+    } routing;
+    // Sends are strictly forward. Trace each solo back to its sources, then
+    // follow its output through later lanes without admitting unrelated inputs.
+    template<class Read> Routing laneRouting(Read read) const {
+        Routing r;
+        r.perVoice=juce::jlimit(0,3,juce::roundToInt(read(polyLanes)));
+        const bool any=read(solo[0])>.5f||read(solo[1])>.5f||read(solo[2])>.5f;
+        r.input[3]=!any;
+        for(int i=2;i>=0;--i){
+            const int send=juce::roundToInt(read(lane[i]+8));
+            const int dst=r.output[i]=send?i+send:3;
+            const bool enabled=read(mute[i])<.5f && i+send<3;
+            r.input[i]=enabled && (!any || read(solo[i])>.5f || (dst<3 && r.input[dst]));
+            r.run[i]=enabled;
+        }
+        bool through[3]{};
+        for(int i=0;i<3;++i){
+            r.run[i]=r.run[i] && (r.input[i] || through[i]);
+            if(r.run[i] && r.output[i]<3)through[r.output[i]]=true;
+        }
+        return r;
+    }
     float val[controlsMax]{}, goal[controlsMax]{}, ramp[controlsMax]{};
     int remaining[controlsMax]{};
     bool firstBlock=true;
@@ -197,6 +222,8 @@ struct Orbit final : Engine
             choice("MIDI CC",prefix+"Target",destinations);
             add("MIDI CC",prefix+"Depth",-1,1,0);
         }
+        // A single prefix length rules out invalid, non-contiguous poly chains.
+        polyLanes=choice("Mixer","Poly lanes",{"None","Lane 1","Lanes 1-2","All three"},3);
         for (int k=hostEnd;k<int(controls.size());++k) hosttext::hidden(*this,k);
         // Values that jump at block boundaries instead of ramping.
         for (int k : {bypassId,pitchWheel,modWheel,masterPitch,polyphony,monoMode,glideOn,glideMode,glideTime,bendRange,velocitySens})
@@ -289,6 +316,8 @@ struct Orbit final : Engine
         double cursor[stacks]{};
         Grain grains[8];
     };
+    struct LaneState { Filter filter[2][2]; };
+    LaneState sharedFX[3];
     struct Voice {
         int note=-1, chan=0;
         uint64_t id=0;
@@ -296,7 +325,7 @@ struct Orbit final : Engine
         float velocity=0, pitch=0, random=0, phase[2]{}, hold[2]{};
         ADSR amp, mod;
         Generator gen[generators];
-        Filter filter[3][2][2];
+        LaneState fx[3];
     };
     std::vector<Voice> voices=std::vector<Voice>(poly);
     struct Channel {
@@ -542,12 +571,12 @@ struct Orbit final : Engine
         };
         return distort(s*g+bias)-distort(bias);
     }
-    Pair laneFX(Voice& v,int i,Pair in,const float* mod) const {
+    Pair laneFX(LaneState& state,int note,int i,Pair in,const float* mod) const {
         auto a=val+lane[i];
         int filter=int(a[0]), sat=int(a[4]);
         float g=0,k=0,boost=1;
         if (filter) {
-            float cutoff=a[1]*std::exp2(clip(mod[0]*7+(v.note-60)*a[3]/12,-12,12));
+            float cutoff=a[1]*std::exp2(clip(mod[0]*7+(note-60)*a[3]/12,-12,12));
             g=std::tan(tau*.5f*clip(cutoff/sr,.0001f,.46f));
             k=1/clip(a[2]+mod[1]*10,.5f,15);
         }
@@ -556,8 +585,8 @@ struct Orbit final : Engine
         auto channel=[&](float dry,int ch) {
             float wet=dry;
             if (a[7]==0) wet=drive(wet,sat,boost,a[6]);
-            if (filter) wet=v.filter[i][ch][0].run(wet,g,k,filter);
-            if (filter>5) wet=v.filter[i][ch][1].run(wet,g,k,filter);
+            if (filter) wet=state.filter[ch][0].run(wet,g,k,filter);
+            if (filter>5) wet=state.filter[ch][1].run(wet,g,k,filter);
             if (a[7]!=0) wet=drive(wet,sat,boost,a[6]);
             return gain*(dry+mix*(wet-dry));
         };
@@ -576,11 +605,47 @@ struct Orbit final : Engine
             default:return std::sin(t*tau);
         }
     }
-    Pair renderVoice(Voice& v) {
+    struct Frame {
+        Pair sum[4];
+        uint64_t newest=0;
+        int note=60;
+        float mods[9]{};
+    };
+    void routeVoice(Voice& v,Pair (&buses)[4],const float* laneMods,float gain,float pan,Frame& frame) {
+        for(int i=0;i<routing.perVoice;++i)if(routing.run[i])
+            buses[routing.output[i]].add(laneFX(v.fx[i],v.note,i,buses[i],laneMods+3*i));
+        // The envelope applies exactly once, where each voice enters the mix.
+        for(int i=routing.perVoice;i<4;++i){
+            buses[i].pan(gain,pan);
+            frame.sum[i].add(buses[i]);
+        }
+        // Shared effects have one modulation context. Use the newest active voice.
+        if(routing.perVoice<3 && v.id>=frame.newest){
+            frame.newest=v.id; frame.note=v.note;
+            std::copy_n(laneMods,9,frame.mods);
+        }
+    }
+    Pair mixLanes(Frame& frame) {
+        for(int i=routing.perVoice;i<3;++i)if(routing.run[i])
+            frame.sum[routing.output[i]].add(laneFX(sharedFX[i],frame.note,i,frame.sum[i],frame.mods+3*i));
+        return frame.sum[3];
+    }
+    void updateRouting() {
+        const auto next=laneRouting([this](int k){return val[k];});
+        for(int i=0;i<3;++i){
+            if((i<routing.perVoice)!=(i<next.perVoice) || routing.run[i]!=next.run[i] ||
+               routing.input[i]!=next.input[i]){
+                sharedFX[i]=LaneState{};
+                for(auto& v:voices)v.fx[i]=LaneState{};
+            }
+        }
+        routing=next;
+    }
+    void renderVoice(Voice& v,Frame& frame) {
         auto& chan=channels[v.chan];
         bool held=v.down || (chan.sustain && v.amp.stage!=4);
         float amp=v.amp.tick(val+env,1000/sr,held);
-        if (v.amp.stage==0) { v.note=-1; return {}; }
+        if (v.amp.stage==0) { v.note=-1; return; }
         const float sources[]={0,amp,v.mod.tick(val+env+4,1000/sr,held),lfoTick(v,0),
             lfoTick(v,1),v.velocity,(v.note-60)/60.f,clip(chan.wheel+val[modWheel]),chan.pressure,v.random};
         float mods[3+5*generators+9]{};
@@ -607,21 +672,18 @@ struct Orbit final : Engine
             const auto y=renderGenerator(v,i,base,mods+3+5*i,held);
             previous[j]=.5f*(y.l+y.r);
             int send=int(val[osc[i]+3]);
-            if (send!=4 && (!soloActive || (send<3 && val[solo[send]]>.5f))) buses[send].add(y);
+            if (send<4 && routing.input[send]) buses[send].add(y);
         }
         // Publish only after all generators render, keeping feedback one sample late.
         for(int j=0;j<playingCount;++j)v.gen[playing[j]].previous=previous[j];
-        for (int i=0;i<3;++i) {
-            int send=int(val[lane[i]+8]);
-            if (send+i<3 && val[mute[i]]<.5f) buses[send?send+i:3].add(laneFX(v,i,buses[i],mods+3+5*generators+3*i));
-        }
-        buses[3].pan(amp*(1-val[velocitySens]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2]);
-        return buses[3];
+        routeVoice(v,buses,mods+3+5*generators,
+                   amp*(1-val[velocitySens]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2],frame);
     }
     void prepare(double rate,int) override {
         sr=float(rate); counter=0; lastNote=-1; seed=27; firstBlock=true;
         for(auto& v:voices) v=Voice{};
         for(auto& channel:channels) channel=Channel{};
+        for(auto& fx:sharedFX)fx=LaneState{};
     }
     void process(juce::AudioBuffer<float>& stereo,juce::MidiBuffer& midi,double bpm) override {
         stereo.clear();
@@ -649,7 +711,7 @@ struct Orbit final : Engine
             return;
         }
         for(int i=int(val[polyphony]);i<poly;++i) if(voices[i].note>=0) voices[i]=Voice{};
-        soloActive=val[solo[0]]>.5f || val[solo[1]]>.5f || val[solo[2]]>.5f;
+        updateRouting();
         { const float ms=glideTimeMs(val[glideTime]); glide=val[glideOn]>.5f && ms>0 ? 1-std::exp(-4605.17f/(ms*sr)):1.f; }
         rootHz=hz(val[sample]);
         for(int i=0;i<2;++i) {
@@ -689,8 +751,9 @@ struct Orbit final : Engine
                 if ((*iter).numBytes<=3) event((*iter).getMessage());
                 ++iter;
             }
-            Pair out;
-            for(int i=0;i<int(val[polyphony]);++i) if(voices[i].note>=0) out.add(renderVoice(voices[i]));
+            Frame mix;
+            for(int i=0;i<int(val[polyphony]);++i) if(voices[i].note>=0)renderVoice(voices[i],mix);
+            const Pair out=mixLanes(mix);
             l[frame]=out.l*gain;
             r[frame]=out.r*gain;
         }

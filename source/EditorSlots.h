@@ -14,7 +14,7 @@ bool laneStripShown()const{return isRack()&&!spectrum&&!modulatorShown();}
 // Enable, Mute and Solo on each lane header. Geometry follows the seven 100 px
 // columns of the key strip in VisualRack.h.
 Rectangle<int> laneColumn(int lane)const{return {plot.getX()+20+100*lane,plot.getY()+158,100,42};}
-Rectangle<int> laneButton(int lane,int b)const{return {plot.getX()+57+100*lane+21*b,plot.getY()+162,19,15};}
+Rectangle<int> laneButton(int lane,int b)const{return {plot.getX()+57+100*lane+21*b,plot.getY()+164,19,15};}
 int laneFlag(int lane,int b)const{auto& l=rack().lanes[lane];return b==0?l.status:b==1?l.muteId:l.soloId;}
 void paintLaneStrip(Graphics& g){
     if(!laneStripShown())return;

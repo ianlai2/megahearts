@@ -1,29 +1,83 @@
 #pragma once
 // PW Ember: dynamic saturation. Owned by the build lead; moved out of Filters.h.
 #include "Filters.h"
+#include "Motion.h"
+#include <cstring>
 namespace pw {
 struct Ember : Engine {
+    // The exact knob position (0..1) behind a plain value. Converting to % or Hz and back loses the
+    // last bit, which shows up at the Fuzz edges (-95 dBFS against the reference). fromNorm runs
+    // with the exact position whenever a control is set, so the last few positions are kept here
+    // with their results. A few, because hosts also call fromNorm just to ask about other values.
+    struct Knob {
+        std::array<std::atomic<std::uint64_t>,8> slot{};
+        std::atomic<unsigned> newest{0};
+        static std::uint64_t pack(float position,float plain){
+            std::uint32_t a,b;std::memcpy(&a,&position,4);std::memcpy(&b,&plain,4);return (std::uint64_t(a)<<32)|b;
+        }
+        static float part(std::uint64_t pair,int shift){
+            const std::uint32_t bits=std::uint32_t(pair>>shift);float v;std::memcpy(&v,&bits,4);return v;
+        }
+        // Calls f(position, plain) from the newest slot back until it returns true.
+        template<class F> bool find(F&& f) const {
+            const unsigned top=newest.load(std::memory_order_relaxed);
+            for(unsigned k=0;k<slot.size();k++){
+                const auto pair=slot[(top-k)%slot.size()].load(std::memory_order_relaxed);
+                if(pair!=0&&f(part(pair,32),part(pair,0)))return true;
+            }
+            return false;
+        }
+        // `back` converts plain to position. JUCE repeats every change with that rounded position;
+        // the repeat returns the value already kept and is not stored.
+        template<class Back> float note(float position,float plain,Back&& back){
+            float kept=plain;bool repeat=false;
+            find([&](float t,float v){if(t!=position&&back(v)!=position)return false;kept=v;repeat=t!=position;return true;});
+            if(repeat)return kept;
+            const auto pair=pack(position,plain);
+            const unsigned top=newest.load(std::memory_order_relaxed);
+            if(slot[top%slot.size()].load(std::memory_order_relaxed)!=pair){
+                slot[(top+1)%slot.size()].store(pair,std::memory_order_relaxed);
+                newest.store(top+1,std::memory_order_relaxed);
+            }
+            return plain;
+        }
+        // The kept position if one belongs to this plain value, else the computed one.
+        float position(float plain,float computed) const {
+            float t=computed;
+            find([&](float a,float v){if(v!=plain||std::abs(a-computed)>1.e-5f)return false;t=a;return true;});
+            return t;
+        }
+    };
+    Knob driveKnob,colorKnob;
+    static float drivePosition(float v){ return float(v/100.); }
+    static float colorPosition(float hz){ return float(std::sqrt(std::clamp((hz-50.)/1950.,0.,1.))); }
     Ember(){
         // Host identity matches the reference: names, order, ranges, defaults,
         // normalised curves and display strings (work/fat_params.py).
         auto pct=[](float v,int){return pwtext::percent(v);};
         auto pctN=[](double t,int){return pwtext::percent(t*100.);};
-        int k=add("Saturation","Drive",0,100,52,0,"");at(k).hostName="Drive";at(k).id="drive";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
+        int k=add("Saturation","Drive",0,100,52,0,"");at(k).hostName="Drive";at(k).id="drive";
+        at(k).toNorm=drivePosition;
+        at(k).fromNorm=[this](float t){return driveKnob.note(t,100.f*t,drivePosition);};
+        at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
         k=add("Saturation","Fuzz",0,100,27,0,"");at(k).hostName="Fuzz";at(k).id="fuzz";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
         k=add("Saturation","Width",-100,100,0,0,"");at(k).hostName="Width";at(k).id="width";
         at(k).toText=[](float v,int){return pwtext::side(v);};// Width text = (t-0.5)*200 in float, rounded half-to-even (fitted exactly
         // to the reference over a 2001-point sweep).
         at(k).normText=[](double t,int){volatile float u=float(t)-.5f;volatile float v=u*200.f;return pwtext::side(double(v));};
         k=add("Saturation","Color",50,2000,50,0,"");at(k).hostName="Color";at(k).id="color";
-        at(k).toNorm=[](float hz){return std::sqrt(std::clamp((hz-50.f)/1950.f,0.f,1.f));};
-        at(k).fromNorm=[](float t){return 50.f+1950.f*t*t;};
+        at(k).toNorm=colorPosition;
+        at(k).fromNorm=[this](float t){return colorKnob.note(t,50.f+1950.f*t*t,colorPosition);};
         at(k).toText=[](float v,int){return pwtext::hertz(v);};at(k).normText=[](double t,int){return pwtext::hertz(50.+1950.*t*t);};at(k).fromText=pwtext::parse;
         k=add("Saturation","Mix",0,100,100,0,"");at(k).hostName="Mix";at(k).id="mix";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
+        for(int i=0;i<5;i++)last[i]=target(i);   // a new instance glides from the defaults, as the reference does
     }
     // Signal path, identified from audio in/out of the reference only (Ember-QA.md):
     // 2x upsampling, a per-channel envelope that normalises the signal to u = v / env, the
     // Color peaking filter on u, a tabulated shaper, the Fuzz pulse, the envelope put back,
-    // a stereo-linked lookahead limiter, 2x downsampling, then Width and Mix.
+    // a stereo-linked lookahead limiter, 2x downsampling, then Mix and Width.
+    // Everything except the Color filter runs in single precision, and the order of the float
+    // operations below is part of the match: changing it costs up to 50 dB at the Fuzz edges.
 
     // Color: peaking filter on the normalised signal at the 2x rate. depth = min(1, 10 * knob),
     // Q 0.66, peak gain (1 + depth)^2 and level trim 1 / (1 + depth). At 50 Hz it is bypassed.
@@ -34,75 +88,70 @@ struct Ember : Engine {
         return {hz,1./lift,.66,40.*std::log10(lift),1.};
     }
     // Shaper curve: rises like tanh, peaks near 0.91 and folds back as 1/x^2. The formula is
-    // fitted to measurements (no simpler closed form was found): x / (P(t) * (1 + 0.149 x^2))^1.5
-    // with P a 12-term Chebyshev series in t = (x - 3.9) / (x + 3.9). It is sampled on 64 steps
+    // fitted to measurements (no simpler closed form was found): x / (P(t) * (1 + 0.047 x^2))^1.5
+    // with P a 12-term Chebyshev series in t = (x - 6.34) / (x + 6.34). It is sampled on 64 steps
     // of 15/64 and read linearly, as the reference does; input above 15 holds the last value.
     static constexpr int kCurve=65;
     static constexpr double kFold[12]={
-        1.05601213,0.05815182,0.017633836,0.051754625,0.037404404,0.019608237,
-        0.013966899,0.00848888,0.003856625,0.001487756,0.000631298,0.000149652};
+        1.0129901716,-1.0803969355,-2.2517124903,-1.8033221266,-1.096207136,-0.7405118099,
+        -0.4560922119,-0.2246685486,-0.0953880176,-0.0361941322,-0.0103421137,-0.0017274575};
     static double fold(double x){
-        const double t=(x-3.9)/(x+3.9);
+        const double t=(x-6.34)/(x+6.34);
         double b1=0,b2=0;
         for(int k=11;k>0;k--){const double b=2.*t*b1-b2+kFold[k];b2=b1;b1=b;}
-        return x*std::pow((t*b1-b2+kFold[0])*(1.+.149*x*x),-1.5);
+        return x*std::pow((t*b1-b2+kFold[0])*(1.+.047*x*x),-1.5);
     }
     // The positive half then runs through tanh, sampled in steps of 3/64 up to 3, where it is 1.
     struct Curves {
-        double fold[kCurve],tanh[65];
+        float fold[kCurve],tanh[kCurve];
         Curves(){
-            for(int k=0;k<kCurve;k++)fold[k]=Ember::fold(k*15./64.);
-            for(int k=0;k<64;k++)tanh[k]=std::tanh(k*3./64.);
+            for(int k=0;k<kCurve;k++)fold[k]=float(Ember::fold(k*15./64.));
+            for(int k=0;k<64;k++)tanh[k]=float(std::tanh(k*3./64.));
+            for(int k:{4,7,15})tanh[k]=std::nextafter(tanh[k],0.f);   // the reference's tanh rounds down here
             tanh[64]=1;
         }
     };
     static const Curves& curves(){ static const Curves c; return c; }
-    static double curveAt(double x){
-        const double* v=curves().fold;
-        x*=64./15.;
-        if(x>=kCurve-1)return v[kCurve-1];
-        const int k=int(x);return v[k]+(v[k+1]-v[k])*(x-k);
+    // Linear read at position y, in steps.
+    static float read(const float* v,float y){
+        if(!(y<kCurve-1))return v[kCurve-1];
+        const int k=int(y);return v[k]+(v[k+1]-v[k])*(y-float(k));
     }
-    static double tanhAt(double w){
-        const double* v=curves().tanh;
-        w*=64./3.;
-        if(w>=64)return 1;
-        const int k=int(w);return v[k]+(v[k+1]-v[k])*(w-k);
-    }
+    static float driveGain(float drive){ return .1f+5.f*drive; }
     // Drive stage alone, at unit envelope.
-    static double saturate(double u,double drive){
-        const double gain=.1+5.*drive,trim=1./std::min(1.,gain);
-        const double q=curveAt(std::abs(u)*gain);
-        return trim*(u<0?-q:tanhAt(std::max(1.,gain)*q));
+    static float driveTrim(float gain){ return 1.f/std::min(1.f,gain); }
+    static float saturate(float u,float gain,float trim,const Curves& c){
+        const float q=read(c.fold,std::abs(u)*gain*(64.f/15.f))*trim;
+        return u<0?-q:read(c.tanh,q*gain*(64.f/3.f))*trim;
     }
     // Fuzz subtracts a pulse while the shaped signal lies between these two levels.
-    static constexpr double kFuzzLow=.1,kFuzzHigh=.5;
+    static constexpr float kFuzzLow=.1f,kFuzzHigh=.5f;
     // Static shaper at unit envelope: u = input / envelope, drive and fuzz in 0..1.
     // Returns output / envelope. Pure, so the editor visual can draw exactly what
     // process() applies to a slowly moving signal.
     static double shape(double u,double drive,double fuzz){
-        const double f=saturate(u,drive);
+        const float gain=driveGain(float(drive)),f=saturate(float(u),gain,driveTrim(gain),curves());
         return f>kFuzzLow&&f<=kFuzzHigh?f-fuzz:f;
     }
     // The pulse between two neighbouring samples: both edges are softened by how far the
     // lower of the two has passed the threshold, relative to the step between them.
-    static double pulse(double now,double before){
-        const double low=std::min(now,before),step=std::max(std::abs(now-before),1.e-9);
-        return std::clamp((low-kFuzzLow)/step,0.,1.)-std::clamp((low-kFuzzHigh)/step,0.,1.);
+    static float pulse(float now,float before){
+        const float low=std::min(now,before),scale=1.f/std::max(std::abs(now-before),1.e-9f);
+        return std::clamp((low-kFuzzLow)*scale,0.f,1.f)-std::clamp((low-kFuzzHigh)*scale,0.f,1.f);
     }
 
-    // Halfband resampler, 15 taps, used both ways: one half of the odd taps, scaled for unity
-    // DC gain. The pair delays by 7 samples and the limiter looks ahead 31: 38 in total.
+    // Halfband resampler, used both ways: sinc(n/2)/2 with a 17-point Hamming window, so only the
+    // centre tap (0.5) and the taps at n = 1, 3, 5 and 7 are not zero. The upsampler scales its two
+    // phases to unity gain separately, the downsampler scales the whole filter. The pair delays
+    // by 7 samples and the limiter looks ahead 31: 38 in total.
     static constexpr int kLatency=38,kDry=64,kLook=64,kBlock=64,kRamp=63;
-    static constexpr double kOddSum=2.*(.307699244-.076105969+.023211135-.005239187);
-    static constexpr double kOdd[4]={.307699244/kOddSum,-.076105969/kOddSum,.023211135/kOddSum,-.005239187/kOddSum};
-    // The downsampler keeps the unscaled ratio between its centre tap and its odd taps.
-    static constexpr double kCentre=.5/(.5+.5*kOddSum*kOddSum*4.),kSide=1.-kCentre;
+    static constexpr float kTap[4]={.307164133f,-.0759736076f,.0231707692f,-.00523007615f};
+    static constexpr float kUp=2.00697446f,kDown=1.00174057f;
     static constexpr float kFloor=9.5367431640625e-7f;   // 2^-20, the sleep threshold
-    static constexpr double kMargin=.001;                // limiter headroom added to every peak
+    static constexpr float kCeiling=1.f-.001f;           // the limiter acts above this level
 
     struct Lane {
-        double in[8]{},evens[8]{},odds[8]{},look[kLook]{},before=0;
+        float in[8]{},evens[4]{},odds[8]{},look[kLook]{},before=0;
         float env=0;
         double x1=0,x2=0,y1=0,y2=0;        // Color filter, direct form 1 (it matters while Color moves)
         double tone(double x,const Coeff& f){
@@ -113,88 +162,122 @@ struct Ember : Engine {
     Lane lane[2];
     double sr=48000;
     double last[5]{};                     // control values at the end of the previous host block
-    float envRelease=0,limitRelease=0,limit=1;
-    double ramp[kRamp+1]{},over[kLook]{};   // limiter attack ramp; peak overshoot, newest at lookAt
+    std::atomic<bool> loaded{false};      // a state was loaded: start at its values, without a glide
+    float envRelease=0,limitKeep=0,limit=0;   // limit: gain reduction, the output is divided by 1 + limit
+    float ramp[kRamp+1]{},over[kLook]{};   // limiter attack ramp; peak overshoot, newest at lookAt
     int lookAt=0,hot=0;
     Buffer delay,dry; int pos=0,dryPos=0;
     int quiet=0,quietNeeded=0;
+    static constexpr float kToneSlew=10;  // Hz per sample
+    float toneNow=50;                     // Color frequency at the end of the last segment
+    Coeff toneLast;                       // and its coefficients
+    bool fresh=true;                      // no segment processed since the last reset
     int latency() const override { return kLatency; }
     void prepare(double rate,int) override{
-        sr=rate;pos=dryPos=0;
-        for(int k=0;k<5;k++)last[k]=target(k);
-        delay.setSize(2,int(sr*.011)+4);delay.clear();dry.setSize(2,kDry);dry.clear();
+        sr=rate;
+        delay.setSize(2,int(sr*.011)+4);dry.setSize(2,kDry);
         envRelease=float(std::exp(-1./(.010*2.*sr)));                  // 10 ms
-        // 10 ms half-life. The reference's own constant rounds one float step away from the exact
-        // value at 48 and 96 kHz (measured); other rates use the exact one.
-        float keep=float(std::pow(.5,1./(.010*2.*sr)));
-        if(sr==48000.)keep=std::nextafter(keep,0.f);
-        if(sr==96000.)keep=std::nextafter(keep,1.f);
-        limitRelease=1.f-keep;
-        for(int k=0;k<=kRamp;k++){const double t=double(k)/kRamp;ramp[k]=t*t*(3.-2.*t);}
+        // 10 ms half-life. At 48, 64 and 96 kHz the reference's own constant lies one float step
+        // away from the exact value (measured); at the other rates it is the nearest float.
+        limitKeep=float(std::pow(.5,1./(.010*2.*sr)));
+        if(sr==48000.||sr==64000.)limitKeep=std::nextafter(limitKeep,0.f);
+        if(sr==96000.)limitKeep=std::nextafter(limitKeep,1.f);
+        for(int k=0;k<=kRamp;k++){const float t=float(k)*(1.f/float(kRamp));ramp[k]=t*t*(3.f-2.f*t);}
         curves();   // build the tables off the audio thread
+        // Sleep starts after the Width line has emptied plus two quiet blocks.
+        quietNeeded=(int(std::ceil(.010*sr/kBlock))+2)*kBlock;
+        reset();
+    }
+    // Audio state only: the controls keep their motion through a reset, as in the reference.
+    bool reset() override {
+        pos=dryPos=0;delay.clear();dry.clear();
         for(auto& l:lane)l={};
         for(auto& v:over)v=0;
-        lookAt=hot=0;limit=1;
-        // Sleep starts after the Width line has emptied plus two quiet blocks.
-        quiet=0;quietNeeded=(int(std::ceil(.010*sr/kBlock))+2)*kBlock;
+        lookAt=hot=0;limit=0;quiet=0;fresh=true;
+        return true;
     }
+    void stateLoaded() override { loaded=true; }
+    void bypassedBlock() override { for(int k=0;k<5;k++)last[k]=target(k); }
     // Controls glide linearly over each host block, Color in its normalised (knob) range.
-    double target(int k) const { return k==3?std::sqrt(std::clamp((p(3)-50.)/1950.,0.,1.)):p(k)*(k==2?1.:.01); }
-    Coeff toneAt(double knob) const {
-        const auto fit=color(50.+1950.*knob*knob);
-        auto f=Coeff::make(1,fit.hz,fit.q,fit.db,2.*sr);
-        f.a*=fit.trim;f.b*=fit.trim;f.c*=fit.trim;
-        return f;
+    double target(int k) const {
+        const float v=p(k);
+        if(k==0)return driveKnob.position(v,drivePosition(v));
+        if(k==3)return colorKnob.position(v,colorPosition(v));
+        return float(v/(k==2?1.:100.));
+    }
+    // color() above, with the reference's rounding: double trigonometry on single-precision values.
+    static float toneHz(float knob){ return 50.f+1950.f*(knob*knob); }
+    static float toneLift(float knob){ return 1.f+std::min(1.f,10.f*knob); }
+    Coeff toneAt(float hz,float lift) const {
+        const double w=juce::MathConstants<double>::twoPi*double(hz/float(2.*sr)),trim=1.f/lift;
+        const double alpha=std::sin(w)/(2.*double(.66f)),n=1./(1.+alpha/lift),c=-2.*std::cos(w)*n;
+        return {(1.+alpha*lift)*n*trim,c*trim,(1.-alpha*lift)*n*trim,c,(1.-alpha/lift)*n};
     }
     // Envelope: instant attack, one-pole release toward |v|, in single precision.
     float follow(float& env,float a) const noexcept { env=a>env?a:a+envRelease*(env-a);return env; }
 
     // One step at the 2x rate for both channels: shape, feed the limiter, return its output.
-    void step(const double* v,double* out,double drive,double fuzz,const Coeff& co,bool follows){
+    void step(const float* v,float* out,float gain,float trim,float fuzz,const Coeff& co,bool follows,const Curves& tables){
         lookAt=(lookAt+1)&(kLook-1);
-        double peak=0;
+        float peak=0;
         for(int c=0;c<2;c++){
             Lane& l=lane[c];
-            const double env=follows?follow(l.env,float(std::abs(v[c]))):l.env;
-            const double u=l.tone(env>1.e-30?v[c]/env:0.,co);
-            const double f=saturate(u,drive);
-            const double w=env*(f-(fuzz>0?fuzz*pulse(f,l.before):0.));
+            const float env=follows?follow(l.env,std::abs(v[c])):l.env;
+            const float u=float(l.tone(env>1.e-30f?v[c]/env:0.f,co));
+            const float f=saturate(u,gain,trim,tables);
+            const float w=(f-fuzz*pulse(f,l.before))*env;
             l.before=f;l.look[lookAt]=w;
             peak=std::max(peak,std::abs(w));
         }
-        over[lookAt]=std::max(0.,peak+kMargin-1.);
+        over[lookAt]=std::max(0.f,peak-kCeiling);
         hot=over[lookAt]>0?kRamp:std::max(0,hot-1);
         // Attack: each coming peak pulls the gain down along a smoothstep that completes as the
         // peak arrives; the deepest one wins.
-        double target=0;
+        float target=0;
         if(hot)for(int k=0;k<kRamp;k++)target=std::max(target,over[(lookAt-(kRamp-1)+k)&(kLook-1)]*ramp[kRamp-k]);
-        limit=std::max(float(1.+target),limit+(1.f-limit)*limitRelease);
-        for(int c=0;c<2;c++)out[c]=lane[c].look[(lookAt-(kRamp-1))&(kLook-1)]/limit;
+        limit=std::max(target,limit*limitKeep);
+        const float level=1.f/(1.f+limit);
+        for(int c=0;c<2;c++)out[c]=lane[c].look[(lookAt-(kRamp-1))&(kLook-1)]*level;
     }
     void process(Buffer& buf,juce::MidiBuffer&,double) override{
         const int total=buf.getNumSamples();
         if(total<1)return;
         double now[5],slope[5];   // read each control once: the editor or host may move it meanwhile
-        for(int k=0;k<5;k++){now[k]=target(k);slope[k]=(now[k]-last[k])/total;}
-        for(int start=0;start<total;start+=kBlock)
-            block(buf,start,std::min(kBlock,total-start),slope);
+        const bool snap=loaded.exchange(false);
+        for(int k=0;k<5;k++){now[k]=target(k);if(snap)last[k]=now[k];slope[k]=(now[k]-last[k])/total;}
+        segments(total,[&](int start,int n){block(buf,start,n,slope);});
         for(int k=0;k<5;k++)last[k]=now[k];
     }
     void block(Buffer& buf,int start,int n,const double* slope){
         auto glide=[&](int k,double i){return last[k]+slope[k]*(start+i);};
-        // Color coefficients glide linearly from the start to the end of each sub-block.
-        const Coeff from=toneAt(glide(3,0)),to=toneAt(glide(3,n));
+        // Coefficients are computed at the segment borders and glide linearly between them. The
+        // first segment after a reset starts at its end values (Motion.h).
+        const int first=fresh?n:0;fresh=false;
+        // The Color frequency moves at most 10 Hz per sample, so a large jump takes several segments.
+        const float knob=float(glide(3,n)),want=toneHz(knob),reach=kToneSlew*float(n);
+        toneNow=first?want:toneNow+std::clamp(want-toneNow,-reach,reach);
+        const Coeff to=toneAt(std::abs(want-toneNow)<1.e-3f?want:toneNow,toneLift(knob)),from=first?to:toneLast;
+        toneLast=to;
+        const float gainFrom=driveGain(float(glide(0,first))),gainTo=driveGain(float(glide(0,n)));
+        // The level trim is 1 / min(1, gain); it is the minimum that glides, not its inverse.
+        const float lowFrom=std::min(1.f,gainFrom),lowTo=std::min(1.f,gainTo);
+        const float mixFrom=float(glide(4,first)),mixTo=float(glide(4,n));
         auto blend=[&](double t){
             auto mix=[t](double a,double b){return a+(b-a)*t;};
             return Coeff{mix(from.a,to.a),mix(from.b,to.b),mix(from.c,to.c),mix(from.d,to.d),mix(from.e,to.e)};
         };
+        const Curves& tables=curves();
         const int size=delay.getNumSamples();
         const float inPeak=TailSleep::peak(buf,start,n);
         const bool asleep=inPeak<kFloor&&quiet>=quietNeeded;
-        float outPeak=0;
+        // Both run as single-precision sums, one step per 2x sample, as in the reference.
+        const float gainStep=(gainTo-gainFrom)/float(2*n),lowStep=(lowTo-lowFrom)/float(2*n);
+        float gain=gainFrom,low=lowFrom,outPeak=0;
         for(int i=0;i<n;i++){
-            const double drive=glide(0,i),fuzz=glide(1,i),width=glide(2,i),mix=glide(4,i);
-            double even[2],odd[2],a[2],b[2];
+            const float at=float(i)/float(n);
+            const float fuzz=float(glide(1,i)),mix=mixFrom+(mixTo-mixFrom)*at;
+            const double width=glide(2,i);
+            float even[2],odd[2],a[2],b[2];
             for(int c=0;c<2;c++){
                 Lane& l=lane[c];
                 float x=buf.getSample(c,start+i);
@@ -204,23 +287,28 @@ struct Ember : Engine {
                 l.in[0]=x;
                 // Upsample around input 4 back: the even phase is that input, the odd phase is
                 // the halfband sum half a sample later.
-                even[c]=l.in[4];odd[c]=0;
-                for(int j=0;j<4;j++)odd[c]+=kOdd[j]*(l.in[4+j]+l.in[3-j]);
+                float t[4];
+                for(int j=0;j<4;j++)t[j]=kTap[j]*(l.in[4+j]+l.in[3-j]);
+                even[c]=l.in[4];odd[c]=((t[0]+t[1])+(t[2]+t[3]))*kUp;
             }
             // While asleep the reference advances its envelope by n instead of 2n steps.
             const bool follows=!asleep;
-            step(even,a,drive,fuzz,blend(double(i)/n),true);
-            step(odd,b,glide(0,i+.5),glide(1,i+.5),blend((i+.5)/n),follows);
+            step(even,a,gain,1.f/low,fuzz,blend(double(i)/n),true,tables);
+            gain+=gainStep;low+=lowStep;
+            step(odd,b,gain,1.f/low,float(glide(1,i+.5)),blend((i+.5)/n),follows,tables);
+            gain+=gainStep;low+=lowStep;
             for(int c=0;c<2;c++){
                 Lane& l=lane[c];
-                for(int k=7;k>0;k--){l.evens[k]=l.evens[k-1];l.odds[k]=l.odds[k-1];}
+                for(int k=3;k>0;k--)l.evens[k]=l.evens[k-1];
+                for(int k=7;k>0;k--)l.odds[k]=l.odds[k-1];
                 l.evens[0]=a[c];l.odds[0]=b[c];
                 // Downsample around the even sample 3 back: odd neighbours at +-1, 3, 5 and 7.
-                double out=kCentre*l.evens[3];
-                for(int j=0;j<4;j++)out+=kSide*kOdd[j]*(l.odds[3-j]+l.odds[4+j]);
+                float t[4];
+                for(int j=0;j<4;j++)t[j]=kTap[j]*(l.odds[3-j]+l.odds[4+j]);
+                const float out=(((t[0]+t[2])+(t[1]+t[3]))+.5f*l.evens[3])*kDown;
                 // Mix first; Width then delays the whole mixed signal of one side.
-                const double clean=dry.getSample(c,(dryPos+kDry-kLatency)%kDry);
-                const float mixed=float(clean+mix*(out-clean));
+                const float clean=dry.getSample(c,(dryPos+kDry-kLatency)%kDry);
+                const float mixed=clean*(1.f-mix)+out*mix;
                 delay.setSample(c,pos,mixed);
                 // The lag is a whole number of samples, 0.1 ms per %.
                 const int lag=int(std::floor(std::max(0.,c?-width:width)*.0001*sr+.5));

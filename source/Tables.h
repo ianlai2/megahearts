@@ -4,6 +4,7 @@
 // reference devices; see Tables-QA.md for the method and the residuals.
 #include "Engine.h"
 #include "HostText.h"
+#include "Motion.h"
 #include "Filters.h" // pw::TailSleep
 #include <juce_dsp/juce_dsp.h>
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -53,6 +54,68 @@ public:
                     x[i+k+half]=a-t;
                 }
         }
+    }
+};
+
+// Transform of a real sequence of `size` points by a complex one of half the
+// length, in split arrays so that the compiler can vectorise it. The spectrum
+// holds bins 0..size/2. The inverse is not scaled (forward, then inverse = size * x).
+class RealFft {
+    int m;                                  // complex length
+    std::vector<double> wr,wi,turnRe,turnIm,re,im;
+    std::vector<int> rev;
+    void run() {
+        for(int i=0;i<m;++i) if(i<rev[size_t(i)]) { std::swap(re[size_t(i)],re[size_t(rev[size_t(i)])]); std::swap(im[size_t(i)],im[size_t(rev[size_t(i)])]); }
+        for(int half=1;half<m;half<<=1) {
+            const double* c=wr.data()+half; const double* s=wi.data()+half;   // twiddles of this stage, contiguous
+            for(int i=0;i<m;i+=2*half) {
+                double* __restrict ar=re.data()+i; double* __restrict ai=im.data()+i;
+                double* __restrict br=ar+half; double* __restrict bi=ai+half;
+                for(int k=0;k<half;++k) {
+                    const double tr=br[k]*c[k]-bi[k]*s[k],ti=br[k]*s[k]+bi[k]*c[k];
+                    br[k]=ar[k]-tr; bi[k]=ai[k]-ti;
+                    ar[k]+=tr; ai[k]+=ti;
+                }
+            }
+        }
+    }
+public:
+    explicit RealFft(int size) : m(size/2),wr(size_t(size/2)),wi(wr),turnRe(size_t(size/4+1)),turnIm(turnRe),re(wr),im(wr),rev(size_t(size/2)) {
+        for(int half=1;half<m;half<<=1) for(int k=0;k<half;++k) {
+            wr[size_t(half+k)]=std::cos(dpi*k/half); wi[size_t(half+k)]=-std::sin(dpi*k/half);
+        }
+        for(int k=0;k<=m/2;++k) { turnRe[size_t(k)]=std::cos(dpi*k/m); turnIm[size_t(k)]=-std::sin(dpi*k/m); }
+        for(int i=1,j=0;i<m;++i) {
+            int bit=m>>1;
+            for(;j&bit;bit>>=1) j^=bit;
+            j^=bit;
+            rev[size_t(i)]=j;
+        }
+    }
+    void forward(const double* x,Z* out) {
+        for(int i=0;i<m;++i) { re[size_t(i)]=x[2*i]; im[size_t(i)]=x[2*i+1]; }
+        run();
+        out[0]=re[0]+im[0]; out[m]=re[0]-im[0];
+        for(int k=1;k<=m/2;++k) {
+            const size_t a=size_t(k),b=size_t(m-k);
+            const Z even(.5*(re[a]+re[b]),.5*(im[a]-im[b])),odd(.5*(im[a]+im[b]),-.5*(re[a]-re[b]));
+            const Z t=odd*Z(turnRe[a],turnIm[a]);
+            out[b]=std::conj(even-t);
+            out[a]=even+t;
+        }
+    }
+    void inverse(const Z* in,double* x) {
+        // conj(transform(conj(z))), with z rebuilt from the even and odd halves.
+        re[0]=in[0].real()+in[m].real(); im[0]=-(in[0].real()-in[m].real());
+        for(int k=1;k<=m/2;++k) {
+            const size_t a=size_t(k),b=size_t(m-k);
+            const Z even=in[a]+std::conj(in[b]),odd=(in[a]-std::conj(in[b]))*Z(turnRe[a],-turnIm[a]);
+            const Z p=even+Z(-odd.imag(),odd.real()),q=std::conj(even)+Z(odd.imag(),odd.real());
+            re[a]=p.real(); im[a]=-p.imag();
+            re[b]=q.real(); im[b]=-q.imag();
+        }
+        run();
+        for(int i=0;i<m;++i) { x[2*i]=re[size_t(i)]; x[2*i+1]=-im[size_t(i)]; }
     }
 };
 
@@ -286,11 +349,21 @@ struct Section {
         const double w=2*dpi*f/sr,c=std::cos(w),al=std::sin(w)/std::sqrt(2.),a0=1+al;
         b1=(high?-(1+c):1-c)/a0; b0=b2=std::abs(b1)*.5; a1=-2*c/a0; a2=(1-al)/a0;
     }
-    void shelf(double f,double q,double db,double sr) {   // high shelf
-        const double A=std::pow(10.,db/40),w=2*dpi*f/sr,c=std::cos(w),s=2*std::sqrt(A)*std::sin(w)/(2*q);
-        const double a0=(A+1)-(A-1)*c+s;
-        b0=A*((A+1)+(A-1)*c+s)/a0; b1=-2*A*((A-1)+(A+1)*c)/a0; b2=A*((A+1)+(A-1)*c-s)/a0;
-        a1=2*((A-1)-(A+1)*c)/a0; a2=((A+1)-(A-1)*c-s)/a0;
+    void shelf(bool high,double f,double q,double db,double sr) {
+        const double A=std::pow(10.,db/40),w=2*dpi*f/sr,c=high?std::cos(w):-std::cos(w),s=2*std::sqrt(A)*std::sin(w)/(2*q);
+        const double a0=(A+1)-(A-1)*c+s,sign=high?1.:-1.;
+        b0=A*((A+1)+(A-1)*c+s)/a0; b1=-2*A*((A-1)+(A+1)*c)/a0*sign; b2=A*((A+1)+(A-1)*c-s)/a0;
+        a1=2*((A-1)-(A+1)*c)/a0*sign; a2=((A+1)-(A-1)*c-s)/a0;
+    }
+};
+// Direct form I: keeps past inputs and outputs, so it glides smoothly when the
+// coefficients step.
+struct Direct {
+    double x1=0,x2=0,y1=0,y2=0;
+    double tick(double x,const Section& c) {
+        const double y=c.b0*x+c.b1*x1+c.b2*x2-c.a1*y1-c.a2*y2;
+        x2=x1; x1=x; y2=y1; y1=y;
+        return y;
     }
 };
 struct State {
@@ -303,13 +376,45 @@ struct State {
     }
 };
 
-// Parameters move linearly across each host block and land on its end.
-struct Ramp {
-    double from=0,to=0;
-    void next(double target,bool initial=false) { from=initial?target:to; to=target; }
-    double at(double f) const { return from==to ? to : from+(to-from)*f; }
-    bool moving() const { return from!=to; }
+// One control in motion (see Motion.h): its normalised value moves linearly
+// across the host block; value(), in plain units, is exact at rest.
+struct Glide {
+    const Engine* owner=nullptr;
+    int key=0;
+    pw::Motion motion;
+    void bind(const Engine& e,int k) { owner=&e; key=k; }
+    float norm() const {
+        const auto& c=owner->controls[size_t(key)];
+        const float v=owner->p(key);
+        return c.toNorm ? c.toNorm(v) : c.hi>c.lo ? (v-c.lo)/(c.hi-c.lo) : 0.f;
+    }
+    void block(bool initial=false) { if(initial) motion.jump(norm()); else motion.block(norm()); }
+    bool moving() const { return motion.moving(); }
+    // Value after `sample` of the `total` samples of this block.
+    double value(int sample,int total) const {
+        if(!moving() || sample>=total) return double(owner->p(key));
+        const auto& c=owner->controls[size_t(key)];
+        const float t=motion.at(sample,total);
+        return c.fromNorm ? double(c.fromNorm(t)) : c.lo+double(c.hi-c.lo)*double(t);
+    }
 };
+// A coefficient inside one segment: linear from the last segment's end.
+struct Line {
+    double a=0,b=0,d=0;
+    void to(double target,int length,bool snap) { a=snap?target:b; b=target; d=(b-a)/length; }
+    double at(double i) const { return d==0?b:a+d*i; }
+    bool moving() const { return d!=0; }
+};
+// Crossfade from one discrete target to the next: smoothstep of fixed length.
+// A new one may start only on a segment border after the last one has ended.
+struct Crossfade {
+    double pos=0,length=1;
+    bool on=false;
+    void start() { pos=0; on=true; }
+    bool finished() const { return on && pos>=length; }
+    double at(double i) const { const double t=std::min(1.,(pos+i)/length); return t*t*(3-2*t); }
+};
+inline double decibels(double db) { return std::abs(db)<1e-5?1.:std::pow(10.,db/20.); }
 }
 
 struct ShaperTable final : tablefx::Tables {
@@ -328,16 +433,20 @@ struct ShaperTable final : tablefx::Tables {
     bool asleep=false;
     tablefx::State gateFilter;          // both channels share the silence gate
     tablefx::Section low20,high30;
-    tablefx::Ramp gain,offset,turn,width,wetness,level,dcAmount;
+    enum { Gain,Offset,Turn,Width,Wet,Level,lines };
+    tablefx::Glide glide[lines];
+    tablefx::Line line[lines];
+    bool snap=true,blocking=true;       // blocking: the DC filter was on in the last block
     // The frame is a staircase: cell k holds sample k over [k, k+1), repeated with
     // period N. once() and twice() are its exact first and second integrals.
     // Around it sits the loop: positions are clamped (Hold) or reflected (Mirror)
     // at 0 and N before the phase offset is added.
-    static constexpr double span=tablefx::N;
+    // Hold clamps at the start of the last cell, which matters once a phase is added.
+    static constexpr double span=tablefx::N,top=tablefx::N-1;
     struct Curve {
         std::array<double,tablefx::N> f{};
         std::array<double,tablefx::N+1> sum{},area{};
-        double ph=0,base=0,base2=0,one=0,two=0,first=0,last=0;
+        double ph=0,base=0,base2=0,one=0,two=0,first=0,last=0,held=0,held2=0;
         int mode=0;
         void set(const tablefx::Frame& frame) {
             for(int i=0;i<tablefx::N;++i) {
@@ -370,12 +479,14 @@ struct ShaperTable final : tablefx::Tables {
             base=once(ph); base2=twice(ph);
             one=once(span+ph)-base;
             two=twice(span+ph)-base2-span*base;
-            first=value(ph); last=value(span+ph-1e-9);
+            first=value(ph); last=value(top+ph);
+            held=once(top+ph)-base;
+            held2=twice(top+ph)-base2-top*base;
         }
         // First integral of the looped curve.
         double A(double j) const {
             if(mode==2) return once(j+ph);
-            if(mode==0) return j<0 ? j*first : j>span ? one+(j-span)*last : once(j+ph)-base;
+            if(mode==0) return j<0 ? j*first : j>top ? held+(j-top)*last : once(j+ph)-base;
             const double q=std::floor(j/(2*span));
             j-=2*span*q;
             return 2*one*q+(j<=span ? once(j+ph)-base : 2*one-(once(2*span-j+ph)-base));
@@ -384,7 +495,7 @@ struct ShaperTable final : tablefx::Tables {
         // Second integral of the looped curve.
         double B(double j) const {
             if(mode==2) return twice(j+ph);
-            if(mode==0) return j<0 ? .5*j*j*first : j>span ? two+(j-span)*(one+.5*(j-span)*last) : inner(j);
+            if(mode==0) return j<0 ? .5*j*j*first : j>top ? held2+(j-top)*(held+.5*(j-top)*last) : inner(j);
             const double q=std::floor(j/(2*span));
             j-=2*span*q;
             return 2*one*(q*span+q*(q-1)*span+q*j)+(j<=span ? inner(j) : 2*one*(j-span)+inner(2*span-j));
@@ -392,7 +503,7 @@ struct ShaperTable final : tablefx::Tables {
         // Mean of A over a short interval. A is linear between cell and loop edges,
         // so splitting there is exact and avoids the cancellation of B.
         double mean(double lo,double hi) const {
-            double cut[4]{std::floor(hi+ph)-ph,std::floor(hi/span)*span,hi,hi};
+            double cut[4]{std::floor(hi+ph)-ph,mode==0&&hi>=top?top:std::floor(hi/span)*span,hi,hi};
             if(!(cut[0]>lo)) cut[0]=lo;
             if(!(cut[1]>lo)) cut[1]=lo;
             if(cut[0]>cut[1]) std::swap(cut[0],cut[1]);
@@ -413,8 +524,11 @@ struct ShaperTable final : tablefx::Tables {
             if(d<.25) return (mean(lo+h,hi+h)-mean(lo-h,hi-h))/width;
             return (B(hi+h)-B(lo+h)-B(hi-h)+B(lo-h))/(d*width);
         }
-    } curve,oldCurve;
+    } curve[2];
+    int front=0;                        // curve[front] is playing, the other one fades in
+    tablefx::Crossfade fade;
     const tablefx::Frame* shown=nullptr;
+    pw::Motion scan;
     static juce::String driveText(double t) {
         const double v=lowDb+(20.-lowDb)*t;
         return hosttext::fmt("%+.2f",std::abs(v)<.005?0.:v)+hosttext::nb()+"dB";
@@ -440,6 +554,8 @@ struct ShaperTable final : tablefx::Tables {
             [](float t) { return float(100./tablefx::N*std::pow(409.6,double(t))); });
         phase=host("Transfer","Phase","Phase","phase",-180.f,180.f,0.f,hosttext::phaseText);
         trim=hosttext::hidden(*this,add("Transfer","Output",-36,12,0,.01f,"dB"));
+        const int keys[lines]{drive,bias,phase,smooth,wet,trim};
+        for(int k=0;k<lines;++k) glide[k].bind(*this,keys[k]);
     }
     int loopMode() const { return hosttext::index(p(edge),3); }
     int latency() const override { return 3; }
@@ -450,107 +566,133 @@ struct ShaperTable final : tablefx::Tables {
         }
         return v;
     }
-    void targets(bool initial) {
-        const float db=p(drive);
-        gain.next(std::abs(db)<1e-5f?1.:std::pow(10.,double(db)/20.),initial);
-        offset.next(double(p(bias))*.01,initial);
-        turn.next(double(p(phase))/360.*tablefx::N,initial);
-        width.next(double(p(smooth))*.01*tablefx::N,initial);
-        wetness.next(std::clamp(double(p(wet))*.01,0.,1.),initial);
-        level.next(std::pow(10.,double(p(trim))/20.),initial);
-        dcAmount.next(p(dc)>=.5f?1.:0.,initial);
+    void controlBlock(bool initial) {
+        for(auto& g:glide) g.block(initial);
+        const float f=std::clamp((p(frame)-1)/255.f,0.f,1.f);
+        if(initial) scan.jump(f); else scan.block(f);
+    }
+    // Coefficients at the end of the segment that stops after `end` of n samples.
+    void aim(int end,int n,int length) {
+        const double v[lines]{tablefx::decibels(glide[Gain].value(end,n)),glide[Offset].value(end,n)*.01,
+            glide[Turn].value(end,n)/360.*tablefx::N,glide[Width].value(end,n)*.01*tablefx::N,
+            std::clamp(glide[Wet].value(end,n)*.01,0.,1.),tablefx::decibels(glide[Level].value(end,n))};
+        for(int k=0;k<lines;++k) line[k].to(v[k],length,snap);
+        snap=false;
     }
     // Input -1..1 spans the centres of the first and the last cell.
     static double cell(double v) { return .5*(v+1)*(tablefx::N-1)+.5; }
-    const tablefx::Frame& picked() const {
+    const tablefx::Frame& picked(float where) const {
         const auto& bank=select();
-        const double f=std::clamp((double(p(frame))-1)/255.,0.,1.)*double(bank.size()-1);
+        const double f=double(where)*double(bank.size()-1);
         return bank[std::min(size_t(std::floor(f+.5)),bank.size()-1)];
     }
     void prepare(double rate,int) override {
         pull();
         low20.pass(false,20.,2*rate);
         high30.pass(true,30.,2*rate);
-        targets(true);
-        for(auto& c:channel) { c=Channel{}; c.previous=cell(offset.to); }
-        gateFilter={}; asleep=false;
-        shown=&picked();
-        curve.set(*shown);
+        fade.length=.03*rate;
+        controlBlock(true);
+        shown=&picked(scan.to);
+        front=0;
+        curve[0].set(*shown);
+        reset();
     }
+    // Clears the audio state only: the controls keep their motion (see Engine::reset).
+    bool reset() override {
+        for(auto& c:channel) c=Channel{};
+        gateFilter={}; asleep=false; fresh=true;
+        snap=true;
+        blocking=p(dc)>=.5f;
+        if(fade.on) { front=1-front; fade.on=false; }
+        return true;
+    }
+    void bypassedBlock() override { controlBlock(false); }
+    bool fresh=true;                    // no previous table position yet
     void process(juce::AudioBuffer<float>& audio,juce::MidiBuffer&,double) override {
         const int n=audio.getNumSamples();
         if(!n) return;
         if(pull()) shown=nullptr;       // a new bank may reuse the old address
-        targets(false);
+        controlBlock(false);
         const int mode=loopMode();
-        const auto* wanted=&picked();
-        const bool fade=wanted!=shown;
-        if(fade) { oldCurve=curve; curve.set(*wanted); shown=wanted; }
-        const bool moving=offset.moving()||turn.moving()||width.moving()||fade;
-        const double step=1./n;
-        curve.loop(mode,turn.to);
-        if(fade) oldCurve.loop(mode,turn.from);
-        double f0=curve.still(cell(offset.to),width.to);
-        // Blocks are cut into ceil(n/64) slices of nearly equal length.
-        const int slices=(n+63)/64;
-        for(int slice=0;slice<slices;++slice) {
-            const int at=int(juce::int64(slice)*n/slices),count=int(juce::int64(slice+1)*n/slices)-at;
-            const float* left=audio.getReadPointer(0,at);
-            const float* right=audio.getReadPointer(1,at);
-            // Asleep (see pw::TailSleep): exact zeros and frozen state, until the
-            // first non-zero sample.
-            int onset=0;
-            if(asleep) {
-                while(onset<count && left[onset]==0.f && right[onset]==0.f) ++onset;
-                if(onset==count) continue;
-                asleep=false;
+        const bool dcOn=p(dc)>=.5f;
+        if(dcOn && !blocking) for(auto& c:channel) c.high={};
+        blocking=dcOn;
+        pw::segments(n,[&](int at,int count) {
+            aim(at+count,n,count);
+            if(fade.finished()) { front=1-front; fade.on=false; }
+            if(!fade.on) {
+                const auto* wanted=&picked(scan.at(at+count,n));
+                if(wanted!=shown) { curve[1-front].set(*wanted); shown=wanted; fade.start(); }
             }
-            // The silence gate is open for every slice with an audible sample.
-            const float loudest=pw::TailSleep::peak(audio,at,count);
-            const double open=loudest>pw::TailSleep::floor?1.:0.;
-            for(int i=onset;i<count;++i) {
-                double in[2][2];
-                for(int ch=0;ch<2;++ch) {
-                    const float x=audio.getSample(ch,at+i);
-                    const double v=std::isfinite(x)?std::clamp(double(x),-1e4,1e4):0.;
-                    in[ch][0]=allpass(channel[ch].up,v,0);
-                    in[ch][1]=allpass(channel[ch].up,v,1);
-                }
-                double out[2][2];
-                for(int half=0;half<2;++half) {
-                    const double pos=(at+i+.5*half)*step;
-                    const double g=gain.at(pos),off=offset.at(pos),ph=turn.at(pos),w=width.at(pos),m=wetness.at(pos);
-                    const double dry=1-m,volume=level.at(pos),block=dcAmount.at(pos);
-                    if(moving) {
-                        if(turn.moving()) {
-                            curve.loop(mode,ph);
-                            if(fade) oldCurve.loop(mode,ph);
-                        }
-                        f0=curve.still(cell(off),w);
-                        if(fade) f0=pos*f0+(1-pos)*oldCurve.still(cell(off),w);
+            render(audio,at,count,mode,dcOn);
+            if(fade.on) fade.pos+=count;
+        });
+    }
+    void render(juce::AudioBuffer<float>& audio,int at,int count,int mode,bool dcOn) {
+        using tablefx::Line;
+        const Line &gain=line[Gain],&offset=line[Offset],&turn=line[Turn],&width=line[Width],&wetness=line[Wet],&level=line[Level];
+        auto& now=curve[front];
+        auto& next=curve[1-front];
+        const bool fading=fade.on,moving=offset.moving()||turn.moving()||width.moving();
+        now.loop(mode,turn.b);
+        if(fading) next.loop(mode,turn.b);
+        double f0=now.still(cell(offset.b),width.b),g0=fading?next.still(cell(offset.b),width.b):0;
+        if(fresh) { for(auto& c:channel) c.previous=cell(offset.a); fresh=false; }
+        const float* left=audio.getReadPointer(0,at);
+        const float* right=audio.getReadPointer(1,at);
+        // Asleep (see pw::TailSleep): exact zeros and frozen state, until the
+        // first non-zero sample.
+        int onset=0;
+        if(asleep) {
+            while(onset<count && left[onset]==0.f && right[onset]==0.f) ++onset;
+            if(onset==count) return;
+            asleep=false;
+        }
+        // The silence gate is open for every segment with an audible sample.
+        const float loudest=pw::TailSleep::peak(audio,at,count);
+        const double open=loudest>pw::TailSleep::floor?1.:0.;
+        for(int i=onset;i<count;++i) {
+            double in[2][2];
+            for(int ch=0;ch<2;++ch) {
+                const float x=audio.getSample(ch,at+i);
+                const double v=std::isfinite(x)?std::clamp(double(x),-1e4,1e4):0.;
+                in[ch][0]=allpass(channel[ch].up,v,0);
+                in[ch][1]=allpass(channel[ch].up,v,1);
+            }
+            double out[2][2];
+            for(int half=0;half<2;++half) {
+                const double pos=i+.5*half;
+                const double g=gain.at(pos),off=offset.at(pos),w=width.at(pos),m=wetness.at(pos);
+                const double dry=1-m,volume=level.at(pos),turned=fading?fade.at(pos+.5):0.;
+                if(moving) {
+                    if(turn.moving()) {
+                        now.loop(mode,turn.at(pos));
+                        if(fading) next.loop(mode,turn.at(pos));
                     }
-                    const double steady=gateFilter.tick(open,low20);
-                    for(int ch=0;ch<2;++ch) {
-                        auto& c=channel[ch];
-                        const double u=in[ch][half],j=cell(g*u+off);
-                        double v=curve.moved(j,c.previous,w);
-                        if(fade) v=pos*v+(1-pos)*oldCurve.moved(j,c.previous,w);
-                        c.previous=j;
-                        v=dry*u+m*volume*(v-f0+f0*steady);
-                        const double hp=c.high.tick(v,high30);
-                        out[ch][half]=block>=1?hp:v+block*(hp-v);
-                    }
+                    f0=now.still(cell(off),w);
+                    if(fading) g0=next.still(cell(off),w);
                 }
+                const double base=f0+turned*(g0-f0);
+                const double steady=gateFilter.tick(open,low20);
                 for(int ch=0;ch<2;++ch) {
                     auto& c=channel[ch];
-                    const double y=.5*(allpass(c.down,out[ch][0],0)+allpass(c.down,c.odd,1));
-                    c.odd=out[ch][1];
-                    audio.setSample(ch,at+i,float(y));
+                    const double u=in[ch][half],j=cell(g*u+off);
+                    double v=now.moved(j,c.previous,w);
+                    if(fading) v+=turned*(next.moved(j,c.previous,w)-v);
+                    c.previous=j;
+                    v=dry*u+m*volume*(v-base+base*steady);
+                    out[ch][half]=dcOn?c.high.tick(v,high30):v;
                 }
             }
-            // One quiet slice, in and out, is enough to fall asleep.
-            asleep=open==0 && pw::TailSleep::peak(audio,at,count)<pw::TailSleep::floor;
+            for(int ch=0;ch<2;++ch) {
+                auto& c=channel[ch];
+                const double y=.5*(allpass(c.down,out[ch][0],0)+allpass(c.down,c.odd,1));
+                c.odd=out[ch][1];
+                audio.setSample(ch,at+i,float(y));
+            }
         }
+        // One quiet segment, in and out, is enough to fall asleep.
+        asleep=open==0 && pw::TailSleep::peak(audio,at,count)<pw::TailSleep::floor;
     }
 };
 
@@ -612,8 +754,10 @@ struct Design {
 struct Designer {
     static constexpr int P=4096,cycles=16;
     static constexpr double fadeStart=.9483;
-    Fft small{P},large{P*cycles};
-    std::vector<Z> a=std::vector<Z>(size_t(P)), b=std::vector<Z>(size_t(P*cycles));
+    Fft small{P};
+    RealFft large{P*cycles};
+    std::vector<Z> a=std::vector<Z>(size_t(P)), bins=std::vector<Z>(size_t(P*cycles/2+1));
+    std::vector<double> b=std::vector<double>(size_t(P*cycles));
     Lattice lattice;
     Design built;
     bool valid=false;
@@ -659,24 +803,24 @@ struct Designer {
             }
         } else {
             constexpr int M=P*cycles;
-            std::fill(b.begin(),b.end(),Z{});
+            std::fill(b.begin(),b.end(),0.);
             for(int i=0;i<P;++i) {
                 const double w=hann(double(i)/P)/P;
                 b[size_t(i)]=a[size_t(i)].real()*w;
                 if(i) b[size_t(M-i)]=a[size_t(P-i)].real()*w;
             }
-            large.run(b.data(),false);
+            large.forward(b.data(),bins.data());
             const double floor=std::max(1e-30,5.0118723e-9*std::sqrt(total));
-            for(auto& v:b) v=std::log(std::max(std::abs(v),floor));
-            large.run(b.data(),true);
-            for(int i=1;i<M/2;++i) b[size_t(i)]*=2.;
-            for(int i=M/2+1;i<M;++i) b[size_t(i)]=0.;
-            for(auto& v:b) v/=double(M);
-            large.run(b.data(),false);
-            for(auto& v:b) v=std::exp(v);
-            large.run(b.data(),true);
+            for(auto& v:bins) v=.5*std::log(std::max(std::norm(v),floor*floor));
+            large.inverse(bins.data(),b.data());
+            b[0]/=M; b[size_t(M/2)]/=M;
+            for(int i=1;i<M/2;++i) b[size_t(i)]*=2./M;
+            std::fill(b.begin()+M/2+1,b.end(),0.);
+            large.forward(b.data(),bins.data());
+            for(auto& v:bins) v=std::exp(v);
+            large.inverse(bins.data(),b.data());
             for(int i=0;i<M;++i) {
-                double v=b[size_t(i)].real()*2./M;
+                double v=b[size_t(i)]*2./M;
                 if(r<1) v*=fade(double(i)/P,fadeStart*r);
                 k[size_t(i)]+=weight*v;
             }
@@ -699,7 +843,11 @@ struct Designer {
         if(w>0) addNode(d,G,.25*std::pow(16.,(i+1)/6.),w);
         lattice.finish();
     }
-    static int half(double sr) { return int(std::lround(sr*N/48000.)); }
+    // Block size of the control clock: 256 up to 48 kHz, doubling with the rate
+    // (measured: 256 at 44.1 and 48, 512 at 88.2 and 96, 1024 at 192 kHz).
+    static int grid(double sr) { int g=256; while(g<256*sr/48000.) g*=2; return g; }
+    // Half the kernel length (measured: 1882, 2048, 3764, 4096, 7527 samples from 44.1 to 176.4 kHz).
+    static int half(double sr) { return int(std::ceil(sr*N/48000.-1e-6)); }
     void build(const Design& d,double sr,Kernel& out) {
         if(!valid || !built.sameShape(d)) shape(d);
         built=d;
@@ -731,17 +879,28 @@ struct Designer {
 struct FilterTable final : tablefx::Tables, private juce::Thread {
     using C=tablefx::C;
     using Kernel=tablefx::Kernel;
-    static constexpr int hop=Kernel::hop,bins=Kernel::bins,fadeLength=512;
+    static constexpr int hop=Kernel::hop,bins=Kernel::bins;
+    // Every `grid` samples since the last reset the controls are read and, if they
+    // changed, a kernel is designed. It fades in over the `grid` samples that start
+    // `lead` = 2*grid samples after the reading (see Designer::grid).
+    int grid=256,lead=512;
     int bypass,frame,cutoff,resonance,wet,mode,trim;
     juce::dsp::FFT fft{8};
-    // Kernels: active, incoming (while fading) and the one being designed.
-    Kernel kernels[3];
-    int now=0,next=1,spare=2,fading=-1;
-    // The worker holds `desk` while it designs; the audio thread only try-locks it.
-    juce::SpinLock desk;
-    tablefx::Designer designer;
-    tablefx::Design asked,job;
-    bool jobReady=false,jobDone=false;
+    // One kernel plays (now), one may be fading in (next), the others are on order.
+    enum { Free,Ordered,Ready };
+    struct Slot {
+        Kernel kernel;
+        tablefx::Design design;
+        juce::int64 due=0;
+        unsigned serial=0;
+        std::atomic<int> state{Free};
+    } slot[6];
+    int now=0,next=-1,faded=0;
+    int order[6]{},ordered=0;           // slots on order, oldest first (audio thread)
+    juce::int64 clock=0;
+    unsigned serial=0;
+    tablefx::Designer designer;         // worker thread, or prepare() while that is stopped
+    tablefx::Design asked;
     struct Voice {
         std::vector<float> past;            // input history for the head and the dry delay
         std::vector<C> spectra;             // ring of input spectra
@@ -750,7 +909,9 @@ struct FilterTable final : tablefx::Tables, private juce::Thread {
     } voice[2];
     int write=0,fill=0,ring=0,slots=1,mask=0;
     double sr=48000;
-    tablefx::Ramp blend,volume;
+    tablefx::Glide scan,pitch,peak,blend,volume;
+    tablefx::Line amount,level;
+    bool snap=true;
     FilterTable() : Tables(false), juce::Thread("Prism design") {
         bypass=bypassControl(*this,"Spectrum");
         frame=host("Spectrum","Frame","Frame","frame",1.f,256.f,1.f,frameText);
@@ -765,6 +926,8 @@ struct FilterTable final : tablefx::Tables, private juce::Thread {
         wet=host("Spectrum","Mix","Mix","mix",0.f,100.f,100.f,hosttext::percentText);
         mode=pickControl(*this,"Spectrum","Phase","Phase","phase",{"Minimum","Linear","Original","Raw"});
         trim=hosttext::hidden(*this,add("Spectrum","Output",-36,18,0,.01f,"dB"));
+        scan.bind(*this,frame); pitch.bind(*this,cutoff); peak.bind(*this,resonance);
+        blend.bind(*this,wet); volume.bind(*this,trim);
     }
     ~FilterTable() override { stopThread(-1); }
     int phaseMode() const { return hosttext::index(p(mode),4); }
@@ -802,70 +965,134 @@ struct FilterTable final : tablefx::Tables, private juce::Thread {
         }
         return out;
     }
-    tablefx::Design desired() const {
+    // The design for the control values after `sample` of the n samples of this block.
+    tablefx::Design desired(int sample=1,int n=1) const {
         tablefx::Design d;
-        d.frame=p(frame); d.cutoff=p(cutoff); d.resonance=p(resonance);
+        d.frame=float(scan.value(sample,n)); d.cutoff=float(pitch.value(sample,n)); d.resonance=float(peak.value(sample,n));
         d.mode=phaseMode(); d.table=int(p(table));
         d.bank=&select(); d.owner=external;
         return d;
     }
+    void controlBlock(bool initial) {
+        for(auto* g:{&scan,&pitch,&peak,&blend,&volume}) g->block(initial);
+    }
     void prepare(double rate,int) override {
         stopThread(-1);
         sr=rate;
+        grid=tablefx::Designer::grid(sr);
+        lead=2*grid;
         pull();
+        controlBlock(true);
         asked=desired();
-        designer.build(asked,sr,kernels[now]);
+        now=0; next=-1; ordered=0;
+        designer.build(asked,sr,slot[0].kernel);
         // Size every kernel now: nothing allocates on the audio thread later.
-        for(auto& k:kernels) if(&k!=&kernels[now]) k=kernels[now];
-        fading=-1; jobReady=jobDone=false;
-        slots=kernels[now].count;
+        for(auto& k:slot) { if(&k!=slot) k.kernel=slot[0].kernel; k.state=Free; }
+        slots=slot[0].kernel.count;
         const int need=tablefx::Designer::half(sr)+2*hop;
         int size=1;
         while(size<need) size<<=1;
         mask=size-1;
         for(auto& v:voice) {
-            v.past.assign(size_t(size+hop),0.f);
-            v.spectra.assign(size_t(slots*bins),C{});
+            v.past.resize(size_t(size+hop));
+            v.spectra.resize(size_t(slots*bins));
+        }
+        clear();
+        startThread();
+    }
+    void clear() {
+        for(auto& v:voice) {
+            std::fill(v.past.begin(),v.past.end(),0.f);
+            std::fill(v.spectra.begin(),v.spectra.end(),C{});
             for(auto& t:v.tail) t.fill(0.f);
             v.frame.fill(0.f);
         }
         write=fill=ring=0;
-        blend.next(std::clamp(double(p(wet))*.01,0.,1.),true);
-        volume.next(std::pow(10.,double(p(trim))/20.),true);
-        startThread();
+        clock=0;
+        snap=true;
+    }
+    // Clears the audio state only. The kernel for the settled controls is taken at
+    // once if the worker has it (see bypassedBlock), else it fades in when ready.
+    bool reset() override {
+        clear();
+        place(desired());
+        while(ordered>0 && (waits() ? await(order[0]) : slot[order[0]].state.load(std::memory_order_acquire)==Ready)) {
+            if(next>=0) slot[now].state=Free,now=next;
+            next=-1;
+            slot[now].state=Free;
+            now=take(0);
+        }
+        if(next>=0) { slot[now].state=Free; now=next; next=-1; }
+        for(int i=0;i<ordered;++i) slot[order[i]].due=0;
+        return true;
+    }
+    void bypassedBlock() override {
+        controlBlock(false);
+        place(desired());
+        // Keep only the newest finished kernel, so that the queue never fills up.
+        while(ordered>1 && slot[order[0]].state.load(std::memory_order_acquire)==Ready) slot[take(0)].state=Free;
     }
     void run() override {
         while(!threadShouldExit()) {
-            wait(5);
-            const juce::SpinLock::ScopedLockType lock(desk);
-            if(!jobReady) continue;
-            designer.build(job,sr,kernels[spare]);
-            jobReady=false;
-            jobDone=true;
+            wait(20);
+            for(;;) {
+                Slot* job=nullptr;          // the oldest order
+                for(auto& k:slot) if(k.state.load(std::memory_order_acquire)==Ordered && (!job || k.serial<job->serial)) job=&k;
+                if(!job || threadShouldExit()) break;
+                designer.build(job->design,sr,job->kernel);
+                job->design.owner.reset();   // designer.built keeps the bank alive and frees it on this thread
+                job->state.store(Ready,std::memory_order_release);
+            }
         }
     }
-    // Called at hop boundaries. Cheap designs run here; a new minimum-phase shape
-    // needs long transforms and goes to the worker.
-    void refresh() {
-        if(fading>=0) return;
-        const juce::SpinLock::ScopedTryLockType lock(desk);
-        if(!lock.isLocked() || jobReady) return;
-        bool ready=jobDone;
-        jobDone=false;
-        if(!ready) {
-            auto d=desired();
-            if(d==asked) return;
-            asked=d;
-            if(d.mode==0 && !designer.built.sameShape(d)) { job=d; jobReady=true; return; }
-            designer.build(d,sr,kernels[spare]);
-        }
-        std::swap(next,spare);
-        fading=0;
-        for(int ch=0;ch<2;++ch) tail(ch,next,1);
+    // An offline render waits for the worker, so that it is exact; live audio never does.
+    bool waits() const { return offline; }
+    bool await(int k) {
+        while(slot[k].state.load(std::memory_order_acquire)!=Ready) { notify(); juce::Thread::yield(); }
+        return true;
     }
-    void tail(int ch,int kernel,int slot) {
+    int take(int i) {
+        const int k=order[i];
+        for(--ordered;i<ordered;++i) order[i]=order[i+1];
+        return k;
+    }
+    // Orders a kernel if the design changed. Skipped while every slot is busy; the
+    // next reading tries again.
+    void place(const tablefx::Design& d) {
+        if(d==asked) return;
+        int k=-1;
+        for(int i=0;i<int(std::size(slot));++i) if(i!=now && i!=next && slot[i].state.load(std::memory_order_acquire)==Free) k=i;
+        if(k<0) return;
+        asked=d;
+        slot[k].design=d;
+        slot[k].due=clock+lead;
+        slot[k].serial=++serial;
+        order[ordered++]=k;
+        slot[k].state.store(Ordered,std::memory_order_release);
+        notify();
+    }
+    // Called on the grid, before the sample at `clock`.
+    void refresh(const tablefx::Design& d) {
+        if(next>=0) {                       // the last fade has ended
+            slot[now].state=Free;
+            now=next; next=-1;
+            for(auto& v:voice) v.tail[0]=v.tail[1];
+        }
+        place(d);
+        // Live, a late kernel starts on the next grid point, and one that was
+        // overtaken by a newer finished one is dropped.
+        while(ordered>0 && slot[order[0]].due<=clock) {
+            if(waits()) await(order[0]);
+            if(slot[order[0]].state.load(std::memory_order_acquire)!=Ready) break;
+            if(next>=0) slot[next].state=Free;
+            next=take(0);
+        }
+        faded=0;
+        if(next>=0) for(int ch=0;ch<2;++ch) tail(ch,next,1);
+    }
+    void tail(int ch,int which,int output) {
         auto& v=voice[ch];
-        const auto& k=kernels[kernel];
+        const auto& k=slot[which].kernel;
         std::array<C,bins> sum{};
         for(int part=1;part<k.count;++part) {
             const C* h=k.parts.data()+(part-1)*bins;
@@ -878,7 +1105,7 @@ struct FilterTable final : tablefx::Tables, private juce::Thread {
         std::array<float,4*hop> y{};
         for(int i=0;i<bins;++i) { y[size_t(2*i)]=sum[size_t(i)].real(); y[size_t(2*i+1)]=sum[size_t(i)].imag(); }
         fft.performRealOnlyInverseTransform(y.data());
-        std::copy_n(y.data()+hop,hop,v.tail[slot].data());
+        std::copy_n(y.data()+hop,hop,v.tail[output].data());
     }
     void finishHop() {
         for(auto& v:voice) {
@@ -889,51 +1116,59 @@ struct FilterTable final : tablefx::Tables, private juce::Thread {
             std::copy_n(v.frame.data()+hop,hop,v.frame.data());
         }
         if(++ring==slots) ring=0;
-        if(fading>=fadeLength) { std::swap(now,next); fading=-1; for(auto& v:voice) v.tail[0]=v.tail[1]; }
         for(int ch=0;ch<2;++ch) {
             tail(ch,now,0);
-            if(fading>=0) tail(ch,next,1);
+            if(next>=0) tail(ch,next,1);
         }
     }
-    float convolve(const Voice& v,const Kernel& k,int slot) const {
+    float convolve(const Voice& v,const Kernel& k,int output) const {
         const float* x=v.past.data()+write;     // oldest of the last `hop` inputs
         const float* h=k.head.data();
         float s[8]{};
         for(int i=0;i<hop;i+=8) for(int j=0;j<8;++j) s[j]+=h[i+j]*x[i+j];
-        return ((s[0]+s[4])+(s[1]+s[5]))+((s[2]+s[6])+(s[3]+s[7]))+v.tail[slot][size_t(fill)];
+        return ((s[0]+s[4])+(s[1]+s[5]))+((s[2]+s[6])+(s[3]+s[7]))+v.tail[output][size_t(fill)];
     }
     void process(juce::AudioBuffer<float>& audio,juce::MidiBuffer&,double) override {
         const int n=audio.getNumSamples();
         if(!n) return;
         pull();
-        blend.next(std::clamp(double(p(wet))*.01,0.,1.));
-        volume.next(std::pow(10.,double(p(trim))/20.));
-        for(int i=0;i<n;++i) {
-            if(fill==0) refresh();
-            const float f=float(blend.at(double(i)/n)),g=float(volume.at(double(i)/n));
-            const float turn=fading>=0?float(fading)/fadeLength:0.f;
-            // past[] is a ring of mask+1 samples whose first `hop` entries are mirrored
-            // past the end, so the head always reads a contiguous run.
-            const int newest=(write+hop-1)&mask;
-            for(int ch=0;ch<2;++ch) {
-                auto& v=voice[ch];
-                auto& z=audio.getWritePointer(ch)[i];
-                const float in=std::isfinite(z)?z:0.f;
-                v.past[size_t(newest)]=in;
-                if(newest<hop) v.past[size_t(newest+mask+1)]=in;
-                v.frame[size_t(hop+fill)]=in;
-                float y=convolve(v,kernels[now],0);
-                float dry=v.past[size_t((newest-kernels[now].delay)&mask)];
-                if(fading>=0) {
-                    y+=turn*(convolve(v,kernels[next],1)-y);
-                    dry+=turn*(v.past[size_t((newest-kernels[next].delay)&mask)]-dry);
-                }
-                z=f>=1?g*y:dry+f*(g*y-dry);
+        controlBlock(false);
+        pw::segments(n,[&](int at,int count) {
+            amount.to(std::clamp(blend.value(at+count,n)*.01,0.,1.),count,snap);
+            level.to(tablefx::decibels(volume.value(at+count,n)),count,snap);
+            snap=false;
+            for(int i=0;i<count;++i) {
+                if(clock%grid==0) refresh(desired(at+count,n));
+                tick(audio,at+i,float(amount.at(i)),float(level.at(i)));
             }
-            write=(write+1)&mask;
-            if(fading>=0) ++fading;
-            if(++fill==hop) { fill=0; finishHop(); }
+        });
+    }
+    void tick(juce::AudioBuffer<float>& audio,int i,float f,float g) {
+        const float turn=next>=0?float(faded)/float(grid):0.f;
+        const Kernel& a=slot[now].kernel;
+        const Kernel& b=slot[next>=0?next:now].kernel;
+        // past[] is a ring of mask+1 samples whose first `hop` entries are mirrored
+        // past the end, so the head always reads a contiguous run.
+        const int newest=(write+hop-1)&mask;
+        for(int ch=0;ch<2;++ch) {
+            auto& v=voice[ch];
+            auto& z=audio.getWritePointer(ch)[i];
+            const float in=std::isfinite(z)?z:0.f;
+            v.past[size_t(newest)]=in;
+            if(newest<hop) v.past[size_t(newest+mask+1)]=in;
+            v.frame[size_t(hop+fill)]=in;
+            float y=convolve(v,a,0);
+            float dry=v.past[size_t((newest-a.delay)&mask)];
+            if(next>=0) {
+                y+=turn*(convolve(v,b,1)-y);
+                dry+=turn*(v.past[size_t((newest-b.delay)&mask)]-dry);
+            }
+            z=f>=1?g*y:dry+f*(g*y-dry);
         }
+        write=(write+1)&mask;
+        ++faded;
+        ++clock;
+        if(++fill==hop) { fill=0; finishHop(); }
     }
 };
 
@@ -958,13 +1193,17 @@ struct Convolver final : Engine, private juce::Thread {
     Buffer prepared, delayLine, chunk;
     float late[2][2*stage]{},dryRing[2][stage]{};
     tablefx::Section shelf[2];
-    tablefx::State toneState[2][2];
-    double toneGain=1,toneNow=1e9;
+    tablefx::Direct toneState[2][2];
+    double toneNow=1e9;
     int pos=0,head=0,ringPos=0;
     int tap=0,oldTap=0;
+    tablefx::Crossfade move;                // between two delay taps
+    int filled=0;                           // valid samples in delayLine since reset
     float unityMix=1;
     double sr=48000.0;
-    tablefx::Ramp feedback,colour,blend,volume;
+    tablefx::Glide time,feedback,colour,blend,volume;
+    tablefx::Line loopGain,amount,level;
+    bool snap=true;
     static juce::String msValue(double t) { return hosttext::msText(std::pow(2001.,t)-1.); }
     Convolver() : juce::Thread("Imprint IR worker") {
         using T=tablefx::Tables;
@@ -988,6 +1227,8 @@ struct Convolver final : Engine, private juce::Thread {
         fadeOut=own(add("Impulse","Fade out",0,100,0,.01f,"%"));
         stretch=own(add("Impulse","Stretch",25,400,100,.01f,"%"));
         reverse=own(choice("Impulse","Reverse",{"Off","On"}));
+        time.bind(*this,delay); feedback.bind(*this,fb); colour.bind(*this,tone);
+        blend.bind(*this,wet); volume.bind(*this,trim);
     }
     ~Convolver() override { stopThread(-1); }
     int latency() const override { return stage; }
@@ -1103,25 +1344,28 @@ struct Convolver final : Engine, private juce::Thread {
     void install(Buffer&& b) {
         conv.loadImpulseResponse(std::move(b),sr,Conv::Stereo::yes,Conv::Trim::no,Conv::Normalise::no);
     }
-    void update(double bpm,bool initial) {
-        constexpr double divisions[]={4,6,8,12,16,24,32};
-        const double seconds=synced() ? p(steps)*240.0/(std::max(1.0,bpm)*divisions[hosttext::index(p(denom),7)]) : .001*p(delay);
-        oldTap=tap;
-        tap=std::clamp(int(std::lround(std::clamp(seconds,0.0,16.0)*sr)),0,delayLine.getNumSamples()-2);
-        if(initial) oldTap=tap;
-        feedback.next(double(p(fb))*.01,initial);
-        colour.next(double(p(tone))*.01,initial);
-        blend.next(std::clamp(double(p(wet))*.01,0.,1.),initial);
-        volume.next(std::pow(10.,double(p(trim))/20.),initial);
+    void controlBlock(bool initial) {
+        for(auto* g:{&time,&feedback,&colour,&blend,&volume}) g->block(initial);
     }
-    // Two high shelves around a fixed pivot, trimmed so that the tilt runs from
-    // -20 dB to +20 dB of slope at full setting.
+    int tapAt(double bpm,int sample,int n) const {
+        constexpr double divisions[]={4,6,8,12,16,24,32};
+        const double seconds=synced() ? p(steps)*240.0/(std::max(1.0,bpm)*divisions[hosttext::index(p(denom),7)]) : .001*time.value(sample,n);
+        return std::clamp(int(std::lround(std::clamp(seconds,0.0,16.0)*sr)),0,delayLine.getNumSamples()-2);
+    }
+    // Coefficients at the end of the segment that stops after `end` of n samples.
+    void aim(int end,int n,int length) {
+        loopGain.to(feedback.value(end,n)*.01,length,snap);
+        amount.to(std::clamp(blend.value(end,n)*.01,0.,1.),length,snap);
+        level.to(tablefx::decibels(volume.value(end,n)),length,snap);
+        setTone(colour.value(end,n)*.01);    // steps at the segment border
+        snap=false;
+    }
+    // A low and a high shelf with opposite gains, up to 20 dB each.
     void setTone(double t) {
         if(t==toneNow) return;
         toneNow=t;
-        shelf[0].shelf(122.,.354,20*t,sr);
-        shelf[1].shelf(4000.,.354,20*t,sr);
-        toneGain=std::pow(10.,-t);
+        shelf[0].shelf(false,122.,.354,-20*t,sr);
+        shelf[1].shelf(true,4000.,.354,20*t,sr);
     }
     void prepare(double rate,int) override {
         stopThread(-1);
@@ -1141,15 +1385,23 @@ struct Convolver final : Engine, private juce::Thread {
         conv.reset();
         chunk.setSize(2,stage);
         delayLine.setSize(2,int(sr*16)+4);
-        delayLine.clear();
+        move.length=.05*sr;
+        toneNow=1e9;
+        controlBlock(true);
+        clear();
+        startThread();
+    }
+    void clear() {
         for(auto& c:late) std::fill_n(c,2*stage,0.f);
         for(auto& c:dryRing) std::fill_n(c,stage,0.f);
         for(auto& c:toneState) for(auto& t:c) t={};
-        pos=head=ringPos=0;
-        toneNow=1e9;
-        update(120,true);
-        startThread();
+        pos=head=ringPos=filled=0;
+        move.on=false;
+        snap=true;
     }
+    // Clears the audio state only: the controls keep their motion (see Engine::reset).
+    bool reset() override { conv.reset(); clear(); return true; }
+    void bypassedBlock() override { controlBlock(false); }
     void process(Buffer& b,juce::MidiBuffer&,double bpm) override {
         const int n=b.getNumSamples();
         if(!n) return;
@@ -1168,55 +1420,64 @@ struct Convolver final : Engine, private juce::Thread {
                 }
             }
         }
-        update(bpm,false);
+        controlBlock(false);
+        const bool first=snap;
+        pw::segments(n,[&](int at,int count) {
+            aim(at+count,n,count);
+            if(move.finished()) move.on=false;
+            if(!move.on) {
+                const int wanted=tapAt(bpm,at+count,n);
+                if(first && at==0) tap=oldTap=wanted;
+                if(wanted!=tap) { oldTap=tap; tap=wanted; move.start(); }
+            }
+            render(b,at,count);
+            if(move.on) move.pos+=count;
+        });
+    }
+    void render(Buffer& b,int at,int count) {
         const int length=delayLine.getNumSamples();
         constexpr int wrap=2*stage-1;
-        for(int at=0;at<n;at+=stage) {
-            const int count=std::min(stage,n-at);
-            for(int i=0;i<count;++i) {
-                const double f=double(at+i)/n;
-                const float g=float(feedback.at(f));
-                for(int ch=0;ch<2;++ch) {
-                    auto* line=delayLine.getWritePointer(ch);
-                    const float x=b.getSample(ch,at+i);
-                    // late[] holds the stage output; 65 samples back closes the loop.
-                    line[pos]=(std::isfinite(x)?x:0.f)+g*late[ch][(head+i-stage-1)&wrap];
-                    auto read=[&](int d) { int a=pos-d; if(a<0) a+=length; return line[a]; };
-                    float v=read(tap);
-                    if(tap!=oldTap) v=tablefx::mix(read(oldTap),v,float(f));
-                    chunk.setSample(ch,i,v);
-                }
-                if(++pos==length) pos=0;
+        for(int i=0;i<count;++i) {
+            const float g=float(loopGain.at(i+1));
+            if(filled<length) ++filled;
+            for(int ch=0;ch<2;++ch) {
+                auto* line=delayLine.getWritePointer(ch);
+                const float x=b.getSample(ch,at+i);
+                // late[] holds the stage output; 65 samples back closes the loop.
+                line[pos]=(std::isfinite(x)?x:0.f)+g*late[ch][(head+i-stage-1)&wrap];
+                auto read=[&](int d) { if(d>=filled) return 0.f; int a=pos-d; if(a<0) a+=length; return line[a]; };
+                float v=read(tap);
+                if(move.on) v=tablefx::mix(read(oldTap),v,float(move.at(i+1)));
+                chunk.setSample(ch,i,v);
             }
-            const float target=unity?1.f:0.f;
-            if(target==1.f && unityMix==1.f) {
-                for(int ch=0;ch<2;++ch) for(int i=0;i<count;++i) late[ch][(head+i)&wrap]=chunk.getSample(ch,i);
-            } else {
-                float held[2][stage];
-                for(int ch=0;ch<2;++ch) std::copy_n(chunk.getReadPointer(ch),count,held[ch]);
-                juce::dsp::AudioBlock<float> all(chunk);
-                auto block=all.getSubBlock(0,size_t(count));
-                conv.process(juce::dsp::ProcessContextReplacing<float>(block));
-                for(int i=0;i<count;++i) {
-                    unityMix=target>unityMix?std::min(1.f,unityMix+1.f/512):std::max(0.f,unityMix-1.f/512);
-                    for(int ch=0;ch<2;++ch) late[ch][(head+i)&wrap]=tablefx::mix(chunk.getSample(ch,i),held[ch][i],unityMix);
-                }
-            }
-            for(int i=0;i<count;++i) {
-                const double f=double(at+i)/n;
-                if(toneNow>1e8 || (colour.moving() && (i&7)==0) || (!colour.moving() && i==0)) setTone(colour.at(f));
-                const double w=blend.at(f),v=volume.at(f);
-                for(int ch=0;ch<2;++ch) {
-                    double y=late[ch][(head+i-stage)&wrap];
-                    y=toneGain*toneState[ch][1].tick(toneState[ch][0].tick(y,shelf[0]),shelf[1]);
-                    float& z=b.getWritePointer(ch)[at+i];
-                    const float dry=dryRing[ch][ringPos];
-                    dryRing[ch][ringPos]=std::isfinite(z)?z:0.f;
-                    z=float(double(dry)+w*(v*y-double(dry)));
-                }
-                ringPos=(ringPos+1)&(stage-1);
-            }
-            head=(head+count)&wrap;
+            if(++pos==length) pos=0;
         }
+        const float target=unity?1.f:0.f;
+        if(target==1.f && unityMix==1.f) {
+            for(int ch=0;ch<2;++ch) for(int i=0;i<count;++i) late[ch][(head+i)&wrap]=chunk.getSample(ch,i);
+        } else {
+            float held[2][stage];
+            for(int ch=0;ch<2;++ch) std::copy_n(chunk.getReadPointer(ch),count,held[ch]);
+            juce::dsp::AudioBlock<float> all(chunk);
+            auto block=all.getSubBlock(0,size_t(count));
+            conv.process(juce::dsp::ProcessContextReplacing<float>(block));
+            for(int i=0;i<count;++i) {
+                unityMix=target>unityMix?std::min(1.f,unityMix+1.f/512):std::max(0.f,unityMix-1.f/512);
+                for(int ch=0;ch<2;++ch) late[ch][(head+i)&wrap]=tablefx::mix(chunk.getSample(ch,i),held[ch][i],unityMix);
+            }
+        }
+        for(int i=0;i<count;++i) {
+            const double w=amount.at(i),v=level.at(i);
+            for(int ch=0;ch<2;++ch) {
+                double y=late[ch][(head+i-stage)&wrap];
+                y=toneState[ch][1].tick(toneState[ch][0].tick(y,shelf[0]),shelf[1]);
+                float& z=b.getWritePointer(ch)[at+i];
+                const float dry=dryRing[ch][ringPos];
+                dryRing[ch][ringPos]=std::isfinite(z)?z:0.f;
+                z=float(double(dry)+w*(v*y-double(dry)));
+            }
+            ringPos=(ringPos+1)&(stage-1);
+        }
+        head=(head+count)&wrap;
     }
 };

@@ -81,8 +81,10 @@ inline double sig3f(double v) {
     return double(float(std::strtod(b, nullptr)));
 }
 inline S sig3(double v) {
-    const double shown = v > 0 ? sig3f(v) : v; // 99.99999 shows as 100, not 100.0
-    const int dec = shown <= 0 ? 2 : juce::jlimit(0, 2, 2 - int(std::floor(std::log10(shown))));
+    const double shown = v > 0 ? sig3f(v) : v;
+    // Decimals follow the value before rounding ("10.00 kHz" just below 10 kHz),
+    // except for a float rounding error: 99.99999 shows as 100, not 100.0.
+    const int dec = v <= 0 ? 2 : juce::jlimit(0, 2, 2 - int(std::floor(std::log10(v * 1.000001))));
     return fmt(dec == 2 ? "%.2f" : dec == 1 ? "%.1f" : "%.0f", shown);
 }
 inline S hzText(double hz) { return hz >= 1000. ? sig3(hz / 1000.) + nb() + "kHz" : sig3(hz) + nb() + "Hz"; }

@@ -63,6 +63,9 @@ struct Engine {
     virtual void process(juce::AudioBuffer<float>& stereo,juce::MidiBuffer& midi,double bpm)=0;
     virtual int latency() const { return 0; }
     virtual void loadFile(juce::File) {}
+    // True while the host renders faster than real time: an engine may wait for its worker.
+    // Set before prepare() and before each block.
+    bool offline=false;
     // Called right before a state or patch changes the controls; stateLoaded() always follows,
     // on the same thread.
     virtual void stateLoading() {}

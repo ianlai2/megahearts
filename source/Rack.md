@@ -81,6 +81,6 @@ The **Matrix** pages hold twelve assignments. Each one takes a source, a lane, a
 ## Limits
 
 * The slot effects are our own algorithms. They are not the reference's Snapins and do not sound the same.
-* There is no auxiliary output bus. **Main + Aux** plays the main signal only, and **Aux Only** silences the main output.
+* In Divide, **Main + Aux** also sends each band to its own aux output, after the band's gain, pan, mute and solo. **Aux Only** leaves just the dry part of Main Mix on the main output. The sidechain input has no effect.
 * The MIDI wheel, pitch-tracking and unused MIDI parameters exist for host compatibility, but nothing in the plugin responds to them.
-* There is no support for preset files or external sidechains.
+* No slot effect uses the sidechain input.
