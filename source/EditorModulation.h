@@ -61,6 +61,7 @@ void modConnect(int source,int k){
     hint=rack().sourceNames[source]+"  to  "+e.controls[size_t(k)].label+"     "+modAmount(modFind(source,k));
 }
 bool modDouble(const MouseEvent& ev){
+    if(isRack()&&slotDouble(ev))return true;
     if(!isRack()||!modArmed)return false;
     const int k=find(ev.getPosition());
     if(k<0||!rack().canModulate(k))return false;
@@ -69,6 +70,7 @@ bool modDouble(const MouseEvent& ev){
     return true;
 }
 bool modKey(const KeyPress& key){
+    if(groupEntry&&key.isKeyCode(KeyPress::escapeKey)){closeGroupEntry(false);return true;}
     if(!modArmed||!key.isKeyCode(KeyPress::escapeKey))return false;
     modArmed=0;hint={};repaint();return true;
 }

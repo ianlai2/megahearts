@@ -1,6 +1,6 @@
 # Behaviour spec: Prism Works vs Kilohearts references
 
-Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, M1, M5, D4, O1, O2, O5 to O7, K2, K6, K7, V9 and V10 re-tested; other rows are from the second pass). Visual design stays our own. This file covers interaction and behaviour only.
+Owner: mh-vqa-rack. Status: fourth pass, 18 Dec 23:55. It re-tested V10, K2, O2, O3, O4 and the visual faults on the 22:46 build's editor, and closed K9, V1, V12 and T2 from the DSP owners' QA files. A PASS here is about behaviour, not about sound accuracy. On 19 Dec, M2, M3, M4 and C4 were re-tested on the real rack engine (Rack.h, 18 Dec 23:52). Visual design stays our own. This file covers interaction and behaviour only.
 
 ## How to read this
 
@@ -19,7 +19,7 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 | C1 | Click and drag vertically to change a knob or slider. | 45 px up on Ember Drive: 52 % to 77 %. | PASS | |
 | C2 | Shift while dragging gives fine adjustment. | Ember Drive with Shift: 52 % to 54 %. Also on EQ handles. Drift's frequency line ignores Shift (see F1). | PASS | |
 | C3 | Double-click resets to the default. | Ember Drive back to 52 %. | PASS | |
-| C4 | Right-click opens the parameter context menu: type a value, MIDI CC binding, automation, list of modulations on the control. | Enter value, Reset to default, automation slot and MIDI CC are in the menu. The list of modulations waits for the M2 engine. | PART | M2 (mh-dsp-synth-rack, then mh-vqa-rack) |
+| C4 | Right-click opens the parameter context menu: type a value, MIDI CC binding, automation, list of modulations on the control. | Enter value, Reset to default, automation slot, MIDI CC, and the list of modulations on the control with a menu to add one (Divide and Relay). | PASS | |
 | C5 | Value text entry from that menu, parsed by the parameter's own text-to-value. | Enter value opens a field. Ember "80" gives 80 %, "abc" changes nothing. Relay Gain "-6" and "-6 dB" give -6.00 dB, Pan "50 % L" gives 50 % L. | PASS | |
 | C6 | Scroll wheel on a knob. | Undocumented. Ours: +1 wheel moves Ember Drive 52 % to 67 %. | UNDOC | Probe in host. If the reference ignores the wheel, remove it (EDITOR:). |
 | C7 | Undo and Redo buttons in the top bar undo every plugin action. | Undo tested on all ten, Redo on six (Contour, Vertex, Prism, Fold, Orbit, Ember). The Undo and Redo buttons were clicked on Ember. | PASS | |
@@ -49,9 +49,9 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 | ID | Reference behaviour | Ours | Status | Owner |
 | --- | --- | --- | --- | --- |
 | M1 | Eight macro knobs. Click a macro's label to rename it; the name is saved in the preset and sent to the DAW. | Click a macro's label, or right-click and choose Rename. The host parameter name changes and undo restores it. Right-click route tested here. | PASS | |
-| M2 | Assign modulation: hover a source, click its plus to enter target mode, drag a modulation knob on the target to set the amount; double-click the knob to disconnect; the right-click menu lists modulations (enable toggle, amount, curve, bounds, delete). | EditorModulation.h: drag a source chip onto a control, or click it and drag controls to set depth; double-click disconnects; the right-click menu has enable, amount, curve, bounds and delete. Tested offscreen against a stub engine only. | PART | Engine: mh-dsp-synth-rack (Rack.h) |
-| M3 | Modulators: drag the output display to scale depth; unipolar, bipolar or inverted range; right-click the trigger for sensitivity and mode (Auto, Never, Always, Legato). | EditorModulation.h: LFO and ENV pages show the output; drag for depth, UNI/BI/INV range, trigger menu with mode and sensitivity. Tested offscreen against a stub engine only. | PART | Engine: mh-dsp-synth-rack (Rack.h) |
-| M4 | Add a snapin by clicking the empty lane area; Alt or Cmd enlarges the insert area; drag the title bar to reorder or move; Ctrl or Alt while dropping copies; X removes; groups can be renamed, minimised and copied. | EditorSlots.h: click to add, Alt-click between slots to insert, drag to reorder or onto a lane header, Ctrl or Alt to copy, X removes, per-slot bypass, copy and paste. Our own effect set. Slot groups (rename, minimise) are not built. Tested offscreen against a stub engine only. | PART | Engine: mh-dsp-synth-rack (Rack.h) |
+| M2 | Assign modulation: hover a source, click its plus to enter target mode, drag a modulation knob on the target to set the amount; double-click the knob to disconnect; the right-click menu lists modulations (enable toggle, amount, curve, bounds, delete). | Drag a source chip onto a control, or click it and drag controls to set depth (Shift fine); double-click disconnects; Escape leaves target mode. The right-click menu has enable, amount, curve, bounds and delete. Tested on the real engine: amount, enable, curve and bounds change the sound as set, routes follow a moved slot, and undo, presets and saved state keep them. Lane controls as targets were not measured on the reference; bounds have no counterpart in its saved data. | PASS | |
+| M3 | Modulators: drag the output display to scale depth; unipolar, bipolar or inverted range; right-click the trigger for sensitivity and mode (Auto, Never, Always, Legato). | LFO and ENV pages show the output; drag for depth, UNI/BI/INV range, trigger menu with mode and sensitivity. Range and depth checked on the real engine. Missing: what the four trigger modes do is our own reading, never compared with the reference (Rack.md). | PART | Probe: mh-dsp-synth-rack |
+| M4 | Add a snapin by clicking the empty lane area; Alt or Cmd enlarges the insert area; drag the title bar to reorder or move; Ctrl or Alt while dropping copies; X removes; groups can be renamed, minimised and copied. | Click to add, Alt-click between slots to insert, drag to reorder or onto a lane header, Ctrl or Alt to copy, X removes, per-slot bypass, copy and paste, up to 8 slots. Tested on the real engine, including sound, undo, A/B, New, presets and saved state. Our own effect set. Slot groups: Shift-click marks a run, right-click groups it; the header renames (double-click), folds, drags to move, Ctrl-drags to copy, and removes; the menu also moves or copies to another lane, adds the next effect and ungroups. Names survive presets, saved state and undo. | PASS | |
 | M5 | Lane header: Enable (turns the lane off), Mute, Solo. Footer: Gain, Pan, Mix (and Post in Multipass). | Enable, Mute and Solo buttons on every lane header; clicking the rest of a header opens its page. Mute and Solo re-tested at their new position (2 px lower, clear of Relay's link chips). | PASS | |
 | D1 | Multipass: drag the vertical split bars in the band splitter; splits cannot pass each other. | Dragging a split line moves it (Split 2: 250 to 546 Hz). Splits stop at a neighbour, both by line and by knob (Split 2 at 2.79 kHz, Split 3 at 269 Hz). Split 1 moves only while Band 1 is on, as intended. | PASS | |
 | D2 | Enabling or disabling a band lane adds or removes its split automatically. | Same (the visual and DSP follow Enabled). | PASS | |
@@ -61,9 +61,9 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 | R1 | Snap Heap: a routing button between adjacent lanes toggles parallel; consecutive links form one group. | Chips between lanes toggle series and parallel. Links 1 and 2 group L1 to L3, link 6 groups L6 and L7, and undo works. | PASS | |
 | R2 | Enable turns a lane off completely; Mute bypasses its effects; Solo mutes the others. | Matches Rack.h (dry pass). | PASS | |
 | O1 | Phase Plant generators: add from a popup at the bottom; up to 32; drag to move; Ctrl or Cmd copies; groups; a red arrow marks a missing input; load a sample by browsing or drag-and-drop; drag the play cursor, offset and loop points; Shift for fine loop length; wavetable name opens a browser, with arrows to step. | Add from a popup, up to 32, drag to move, Ctrl-drag to copy, X removes; tested with sound for add and remove. Groups, the red missing-input arrow, and dragging the play cursor, offset and loop points were not seen. Sample and wavetable browsing not tested. | PART | Codex (Orbit.h, VisualOrbit.h); sound: mh-orbit-gen |
-| O2 | Audio-rate modulation by the green plus. | "+ Audio mod" opens a menu of generators with Disconnect. Making a connection was not tested. | PART | Codex |
-| O3 | Three effect lanes with Poly, Mute, Solo, Gain, Mix and Send to; Poly lanes must be enabled left to right. | Check with mh-vqa-orbit / mh-dsp-synth-rack. | UNDOC here | DSP:synth-rack |
-| O4 | Voice: Glide enable, time and mode (always or legato); polyphony (1 = mono, oldest quiet voice stolen); mono retrigger or legato; Master Pitch with cents; Bend Range not saved in presets. | Not reviewed here. | TODO | DSP:synth-rack |
+| O2 | Audio-rate modulation by the green plus. | "+ Audio mod" connects one generator to another, with a choice of mode and a signed depth bar. Connecting changed the output level. Not compared with Phase Plant by ear or by null. | PASS | |
+| O3 | Three effect lanes with Poly, Mute, Solo, Gain, Mix and Send to; Poly lanes must be enabled left to right. | Lane Mixer with Poly or Shared per lane, set from left to right only, plus Mute, Solo, Gain, Mix and Send. Editor tested; the sound of poly lanes was not compared. | PASS | |
+| O4 | Voice: Glide enable, time and mode (always or legato); polyphony (1 = mono, oldest quiet voice stolen); mono retrigger or legato; Master Pitch with cents; Bend Range not saved in presets. | Glide, glide mode, polyphony, Legato or Retrig and Master Pitch exist. Missing: Bend Range is saved in presets, and on the reference it is not. Voice stealing and glide were not compared with Phase Plant. | PART | Orbit.h (Codex) |
 | O5 | On-screen keyboard from a status-bar icon. | Keyboard icon in the status bar; clicking a key plays a note (measured). | PASS | |
 | O6 | MIDI CC modulator: move a controller to bind it; click the bottom field to rebind. | Four MIDI CC modulators. Learn binds the next controller and its value follows. | PASS | |
 | O7 | Envelope graph: drag the points and curve handles. | Envelope points can be dragged (attack 10 to 52.6 ms). Our envelope has straight segments only, so there are no curve handles. | PART | mh-vqa-orbit (curves in OrbitDsp.h), then EDITOR: handles |
@@ -73,14 +73,14 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 | ID | Reference behaviour | Ours | Status | Owner |
 | --- | --- | --- | --- | --- |
 | K1 | 31 fixed third-octave bands. | 31 bands. | PASS | |
-| K2 | Select tool: drag band markers up and down; Shift for fine; right-click a handle to type its gain. | Dragging a handle sets one band, and Shift is fine. Re-tested: right-clicking a handle still opens the analyzer menu, not a gain field. | PART | EDITOR: typed gain on handle right-click |
+| K2 | Select tool: drag band markers up and down; Shift for fine; right-click a handle to type its gain. | Dragging a handle sets one band, Shift is fine, and right-clicking a handle opens a gain field. 6.5 and -4 dB were set; 40 stops at +16; undo works. With Pencil or Sculpt, right-click opens the analyzer menu. | PASS | |
 | K3 | Rectangle select, drag the group, Delete resets it to 0 dB. With one channel edited, the first Delete copies the other channel and the second resets to 0 dB. | Rectangle select, group drag, Delete and Escape work. With L/R on and A = 8, B = 5 dB, the first Delete gives A = 5 and the second gives A = 0. | PASS | |
 | K4 | Sculpt tool with a brush size from a slider or the scroll wheel. | Sculpt paints neighbouring bands; the scroll wheel changes the brush size. | PASS | |
 | K5 | Pencil (draw freehand), Pan (drag, or drag the axis labels), Zoom (drag the gain axis, or scroll over the right axis labels). | Pencil, axis drag, scroll zoom, middle-drag pan and double-click reset work on Contour. | PASS | |
 | K6 | Reference sources: Off, Sidechain (live), Factory profile, User profile, profile from a WAV, Record main or sidechain. | Menu: Capture input, Capture sidechain, Live sidechain, From WAV file, Off. Capture input tested. Factory and user profiles are not built. | PART | EDITOR: profiles |
 | K7 | Match: record input, pick a target, Detail and Amount, Invert option; the result replaces the curve and stays editable. | Amount, Detail and Invert. The old bug is fixed: a +10 dB band on matching noise returns to flat, a captured 10 dB bump gives about +9.5 dB, and repeating Match changes nothing. | PASS | |
 | K8 | Stereo: L/R or M/S dropdown; edit-target selector (both, L, R, M, S); Tab toggles the edit target. | Mode, Edit A/B, and Tab (moves the edit to B when not Linked, does nothing when Linked). | PASS | |
-| K9 | Gain knob; Mix scales all bands toward 0 dB. | Exists. Check the DSP law with mh-dsp-tables-eq. | PASS? | DSP:tables-eq |
+| K9 | Gain knob; Mix scales all bands toward 0 dB. | Gain knob, and Mix scales the band gains without touching Gain (Contour-QA.md; sound accuracy: see the owner's QA file). | PASS | |
 | K10 | Spectrum: mode (octave bars, 1/3 octave, exact) and Falloff in the status bar. | Right-click the graph: Exact, 1/3 octave, Octave; falloff Slow, Medium, Fast. Bar modes checked by eye. Falloff timing was read in code only. The choice isn't saved. | PASS | |
 | K11 | UI resize and scale in the status bar. | See C23. | PASS | |
 
@@ -88,7 +88,7 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 
 | ID | Reference behaviour | Ours | Status | Owner |
 | --- | --- | --- | --- | --- |
-| V1 | Six types: Peak, Low Shelf, High Shelf, Notch, Low Cut, High Cut, each with Cutoff, Gain (not Notch or Cut), Q and Roll-off. | Shape, Frequency, Gain, Q, Slope and Channel per band. | PASS? (DSP owner to confirm the type list) | DSP:tables-eq |
+| V1 | Six types: Peak, Low Shelf, High Shelf, Notch, Low Cut, High Cut, each with Cutoff, Gain (not Notch or Cut), Q and Roll-off. | All six types, in the list and on the band pages (checked by the DSP owner in Vertex-QA.md; sound accuracy: see the owner's QA file). | PASS | |
 | V2 | Add: pick a type from the palette, then click and drag on the 0 dB line. A magic-wand option chooses the type from the click position. | The Add button picks the type; click, or click and drag, on the 0 dB line adds it. "By position" gave High cut at 15 kHz. Its thresholds are our own. | PASS | |
 | V3 | Drag a handle: horizontal moves cutoff; vertical moves gain (peak and shelf) or Q (cut and notch). | Peak: 400 to 650 Hz and +10 dB. Notch: vertical drag moves Q. | PASS | |
 | V4 | Alt while dragging adjusts Q; the wheel over a handle adjusts Q. | Alt drag: Q 0.707 to 1.414. Wheel over the handle also changes Q. | PASS | |
@@ -97,9 +97,9 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 | V7 | Cut filters snap Q to 0.707 while dragging; at 6 dB/oct Q is locked to 0.707. | A Low cut with Q 1.2 snaps to 0.707 while dragged. At 6 dB/oct Q stays 0.707, with Alt too. Typing a Q on the knob at 6 dB/oct was not tested. | PASS (graph) | |
 | V8 | Rectangle select and group drag; Delete removes the selected filters. | Rectangle select moves two filters together. Delete removes both, undo restores them, and Escape clears the selection. | PASS | |
 | V9 | Oversampling dropdown in the status bar: Auto (default), On, Off. It is a host parameter, "Oversample", 3 values, default Auto (parameter dump). | Host parameter "Oversample" with Off, x2 and Auto (default), as a menu on the Master page. Name and texts equal the reference in mh-ableton-qa's round 6. The sound is checked by the DSP owner. | PASS | |
-| V10 | Right-click a handle opens the filter list (a knob per parameter, a bypass toggle per filter, X to remove). | Re-tested: right-clicking a handle still deletes the filter. There is no filter list. | FAIL | EDITOR: |
+| V10 | Right-click a handle opens the filter list (a knob per parameter, a bypass toggle per filter, X to remove). | Right-clicking a handle opens a filter list: on/off, shape, frequency, gain and Q knobs (Shift fine, double-click reset, typed value), slope, channel, and an x to remove. Undo works; Escape, Close or another page closes it; ten filters scroll. | PASS | |
 | V11 | Pan and zoom tools; axis-label drag and scroll zoom both axes. | Scroll zoom on both axes tested here. Axis drag and reset share Contour's code (K5). | PASS | |
-| V12 | Offset knob shifts every frequency; Mix scales gains toward 0 dB, but not Low Cut, High Cut or Notch. | Offset exists. Check the Mix law. | PASS? | DSP:tables-eq |
+| V12 | Offset knob shifts every frequency; Mix scales gains toward 0 dB, but not Low Cut, High Cut or Notch. | Offset and Mix follow the reference to within rounding (Vertex-QA.md): four settings that combine Mix, Gain and Offset miss the -120 dBFS bar. | PASS | |
 | V13 | Stereo modes and Tab, as K8. | As K8. After Tab a new filter gets channel B. | PASS | |
 | V14 | Reference and spectrum options, as K6 and K10. | Spectrum options as K10 (PASS). Reference sources as K6. | PART | As K6 |
 
@@ -123,37 +123,29 @@ Owner: mh-vqa-rack. Status: third pass, 18 Dec 22:40 (C4, C10 to C15, C19, C20, 
 
 | ID | Reference behaviour | Ours | Status | Owner |
 | --- | --- | --- | --- | --- |
-| T1 | Filter Table: Cutoff (harmonic 24 of the table), Resonance, Mix, phase modes Minimum, Linear, Original and Raw (latency differs by mode). | Controls exist. The DSP owner verifies latency per mode. | PASS? | DSP:tables-eq |
-| T2 | Shaper Table: Frame, Drive, Bias, Smooth, Phase, Overflow (repeat, hold, mirror), DC Filter, Mix. | Controls exist. | PASS? | DSP:tables-eq |
+| T1 | Filter Table: Cutoff (harmonic 24 of the table), Resonance, Mix, phase modes Minimum, Linear, Original and Raw (latency differs by mode). | Cutoff, Resonance, Mix and the four phase modes; latency equals the reference per mode. Missing: the host is not told when the latency changes while playing (Tables-QA.md). | PART | SUITE: latency update; Tables.h (mh-tables-2) |
+| T2 | Shaper Table: Frame, Drive, Bias, Smooth, Phase, Overflow (repeat, hold, mirror), DC Filter, Mix. | All controls, including Hold, Repeat and Mirror (sound accuracy: see the owner's QA file). | PASS | |
 | T3 | Convolver: Select Sample opens the IR library, and your own samples can be imported; Start and End trim, Fade In and Out, Stretch (precomputed), Reverse, Delay (ms or tempo), Tone, Feedback, Mix. | Open WAV, drag-and-drop WAV, Clear. No library. | PART | EDITOR: browser (C10) |
 | T4 | Table and IR loading: browser and library. Drag-and-drop is UNDOC on these pages, but the Phase Plant docs allow it for samples. | WAV drop and Open WAV. | PART | |
 | T5 | Factory tables at default (see the tables-eq log question). | Coordinator decision: a browser for tables from the user's own install, plus the user's WAVs. Not built. | FAIL | No session named: coordinator to assign |
 
 ## Still open
 
-1. mh-build-lead: V10 (filter list on right-click), K2 (typed gain on right-click), K6 and V14 (factory and user profiles).
-2. mh-dsp-synth-rack: the M2 to M4 engine. Then mh-vqa-rack tests M2, M3, M4 and the modulation list in C4. M4 slot groups are not built.
-3. Codex: O1 (groups, missing-input arrow, sample cursor and loop dragging) and a check of O2. O7 needs curved envelope segments first (mh-vqa-orbit).
-4. Tables.h session: T3, T4 and T5 (browser for tables and impulses).
-5. DSP owners: O3, O4 and the rows marked "PASS?" (K9, V1, V12, T1, T2).
-6. mh-ableton-qa: host probes for the UNDOC rows (C6 wheel, C8 redo key, C16 and C23 on the other references, C25 hover).
+1. mh-dsp-synth-rack: M3, compare the trigger modes with the reference.
+2. mh-build-lead: K6 and V14 (factory and user profiles), T1 (tell the host about latency changes).
+3. Codex: O1 (groups, missing-input arrow, sample cursor and loop dragging, wavetable browser), O4 (Bend Range in presets).
+4. mh-vqa-orbit: O7 (curved envelope segments), then the curve handles in the editor.
+5. mh-tables-2: T3, T4 and T5 (browser for tables and impulses).
+6. mh-ableton-qa: host probes for C6 and C25.
 
-## Visual faults, third pass
-
-Default and busy renders of all ten plugins (`work/b-vqa-w2/renders` and `out`).
+## Visual faults still open
 
 | Plugin | Fault | Owner |
 | --- | --- | --- |
-| Imprint | With a WAV loaded, Source window shows a plain block, not the impulse's waveform. | VisualTables.h (mh-tables-2) |
-| Divide, Relay | The MIDI page shows Unused 1 to 12, and Pitch wheel and Mod wheel twice. | Rack.h (mh-dsp-synth-rack) |
-| Drift | At the default setting the frequency line runs through the "ms at centre" readout. | EDITOR: |
-| Contour | The handle at 20 kHz covers the axis label "0". The axis goes to 18 dB while bands stop at 16 dB. | EDITOR: |
-| Orbit, Relay and Vertex | The page list's scroll bar is blue-green, not the plugin's accent colour. | EDITOR: |
-| Orbit | Generators 4 to 32 are listed after the Automation pages, away from Generators 1 to 3. | Codex |
-| All | Text in the preset browser's fields sits at the top of the box, not in the middle. | Codex (Presets.h) |
-| Relay | Link chips covered the corner of the Solo button and a stacked lane card. Fixed. | mh-vqa-rack |
+| Imprint | With a WAV loaded, the Source window shows a plain block, not the impulse's waveform. | VisualTables.h (mh-tables-2) |
+| Contour | The axis runs to 18 dB while bands stop at 16 dB. | EDITOR: |
 
-No faults seen in Ember, Fold, Prism or Vertex's plot.
+Fixed and re-tested: Drift's readout, the 20 kHz handle, the MIDI pages, the scroll bar colour, Orbit's generator order, the preset browser's fields and Relay's link chips. The browser fields were tested before mh-build-lead removed the second copy of that fix from Editor.h.
 
 BEHAVIOR-QA DONE is not claimed until these rows are PASS, N/A or documented.
 

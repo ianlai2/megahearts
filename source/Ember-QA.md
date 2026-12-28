@@ -1,6 +1,6 @@
 # Ember QA (reference: Faturator)
 
-Status 2026-12-18: host surface, latency, default state and sound match. Everything below was found from audio in and out of the reference; nothing was decompiled.
+Status 2026-12-19: host surface, latency, settled sound, control moves, silence, Bypass and state loading match. Known misses are listed below. Everything was found from audio in and out of the reference; nothing was decompiled.
 
 ## Host surface
 
@@ -9,45 +9,36 @@ Status 2026-12-18: host surface, latency, default state and sound match. Everyth
 
 ## Sound against the reference
 
-All numbers below come from a private build of this exact `Ember.h` (2026-12-18 14:41), in an offline host, not in Live. They have not been repeated on the shared `work/b` build yet. The bar is a difference of -120 dBFS peak or lower.
+The numbers in the table come from a private build of this exact `Ember.h` (2026-12-19 00:11), in an offline host, not in Live. The bar is a difference of -120 dBFS peak or lower.
 
-**mh-ableton-qa's settings table** (impulse, sweep, pink noise and drums at 44.1, 48 and 96 kHz; same settings and settling): 27 of 28 settings pass. Before this version it was 1.
+**Repeated on the shared build** (`work/b`, built 00:24 on 2026-12-19 with the same `Ember.h`, tested from a copy): parameters 0 differences; settings table 28 of 28, worst -130.5; fresh start 21 of 21, worst -134.9; controls changed during playback 11 of 11 at blocks of 64 and 512; held-out audio -128.9 or lower; gaps and near-silence -141.0 or lower; a control and Bypass in the same block: all five controls, worst -144.5 around the switch and -139.0 later (Color); state loading -147.0; mono -147.0 or lower; NaN stays finite. Random everything: 134 of 135 pass, the miss is -115 at 192 kHz with blocks of 100. CPU 0.44 % against the reference's 0.65 %; while limiting 0.69 % against 0.62 %.
 
-| Group | Worst peak difference, dBFS |
-| --- | ---: |
-| Default, and every Drive, Fuzz, Color and Width setting | -130.5 |
-| Mix 0 / Mix 50 | identical / -138.5 |
-| Random settings 1, 2, 3, 5 to 11 | -128.9 |
-| Random setting 4 (Drive 22, Fuzz 16, Color 54 Hz, Mix 4) | -121.3 |
-| **Random setting 0 (Drive 63, Fuzz 90, Color 149 Hz, Width 55, Mix 30), 96 kHz pink noise** | **-95.3, FAIL** |
+The table below is the fuller run on the private build.
 
-**Held-out audio** (filtered noise, chord and noise bursts, not used for fitting; three rates, 11 settings): -139 dBFS peak or lower everywhere. Drive 0 is bit-identical. The same audio 12 dB hotter, which drives the limiter: -129 or lower. With 50 ms and 150 ms of digital silence cut in: -141 or lower.
+**mh-ableton-qa's settings table** (impulse, sweep, pink noise and drums at 44.1, 48 and 96 kHz): 28 of 28 settings pass, worst -130.5. Mix 0 is identical.
 
-**Fresh start** (one control set before the first block; blocks of 64, 100 and 512): 19 of 21 at -134.9 or lower. Misses: Color 0.8 at blocks of 100 (-21), Drive 0.8 at blocks of 512 (-107).
+| Test | Result |
+| --- | --- |
+| Fresh start, one control set before the first block; blocks of 64, 100 and 512 | 21 of 21, worst -134.9 |
+| One control changed during playback; blocks of 64 and 512 | 11 of 11 each |
+| Gaps of silence at random places and lengths, 10 block sizes, three rates | 360 of 360 with Color at 400 Hz (600 of 600 at other settings on the build before) |
+| Near-silent input and controls changed during a gap | all -141.0 or lower |
+| A control and Bypass changed in the same host block; blocks of 100 and 512, on and off | all five controls, worst -144.5 |
+| Own saved state loaded during playback; blocks of 64, 100 and 512 | -147.0 (was -13.6) |
+| Mono in and out, three rates, two settings | -147.0 or lower |
+| NaN input | output stays finite |
 
-**One control changed during playback** (44.1 kHz pink noise), 9 of 11 pass at each block size:
+**Random everything:** random settings, level, gap, block size (32 to 2048) and sample rate (44.1 to 192 kHz), with all five controls jumping at once. 327 of 330 pass. The three misses are below. This ran on the version just before the last two edits (Bypass in the same block, state loading), which do not touch normal playback.
 
-| Change | 512-sample blocks | 64-sample blocks |
-| --- | ---: | ---: |
-| Drive to 0 | **-100.3** (was -25.2) | **-103.5** (was -1.5) |
-| Drive to 100 | **-105.4** | -124.9 |
-| Color to 50 % | -132.5 | -132.5 |
-| Color to 100 % | -134.9 | **-1.1** |
-| Fuzz, Width, Mix, Bypass on | -134.9 or lower | -134.9 or lower |
-
-CPU at 48 kHz, 512-sample blocks: 0.8 % of real time (reference 1.0 %); 1.5 % while limiting (reference 1.3 %). Measured on the build just before the last edit.
+CPU at 48 kHz, 512-sample blocks: 0.85 % of real time (reference 1.22 %); while limiting 1.36 % (reference 1.37 %).
 
 ## Where it misses
 
-- **Random setting 0 at 96 kHz:** -95.3 on pink noise, -99.8 on drums, -105.6 on the sweep. Cause not found.
-- **Color from 50 Hz to 100 % at 64-sample blocks, and Color on a fresh start at blocks of 100.** Both happen inside one or two segments. Cause not found.
-- **Drive while it moves:** -100 to -107, probably the rounding of the gliding gain; not proven.
-- **Host blocks that are not a multiple of 64, with silence:** -87.7 at blocks of 1000. The sleep rule counts samples, and its step for uneven segments is not measured.
-- **Width while it moves:** the delay is a whole number of samples. When the gliding value falls exactly halfway between two, the reference sometimes picks the other one, up to -27 dBFS for single samples in a 2048-sample block. A resting Width matches.
-- **Near-silent input** (noise at 1.2e-7) in a gap: -60 at the next onset, measured on the 13:58 version and not repeated. **Controls changed during a silent gap:** Color 400 to 900 Hz -51, Drive 52 to 90 -96, Fuzz 27 to 90 -117.
-- **Color 60 Hz with a gap of 4000 samples:** -110.
-- **Not tested:** 88.2 and 192 kHz, mono layouts, loading a saved state into a running instance.
-- The Drive curve has no closed form that I could find. The formula has 12 fitted coefficients and stays within 1.5 float steps of the measured points. Ten differently shaped formulas stopped at the same error, so the rest is probably rounding noise in the reference itself. It is measured up to 9.1 on the curve's input axis, the highest value I could reach; above that it is an extrapolation.
+- **One of 135 random jumps on the shared build:** -115 dBFS at 192 kHz with blocks of 100 (SEED=901), the same kind as the three below.
+- **Three of 330 random jumps of all controls:** -114, -114 and -118 dBFS, 2 to 7 samples each, at 44.1 kHz (blocks of 333) and 192 kHz (blocks of 100 and 1000). They stay with the exact curve points, so the formula for the Drive curve is not the cause. Each control alone stays at -151 or lower in comparable moves, except Color.
+- **Color while it moves far with Fuzz at 100 %:** up to -121 in isolated cases. One segment in eight sometimes uses a frequency one float step lower than ours; the rule was not found.
+- **Drive curve:** no closed form was found. The formula has 12 fitted coefficients and stays within 1.5 float steps of the measured points. It is measured up to 9.1 on the curve's input axis, the highest value that could be reached; above that it is an extrapolation.
+- **Not tested:** Live itself, real-time playback with the editor open.
 
 ## Signal path
 
@@ -60,10 +51,19 @@ Everything except the Color filter runs in single precision. With the exact curv
 5. Fuzz: subtracts Fuzz while the shaped signal is between 0.1 and 0.5, with both edges softened by the step between neighbouring samples. Then the envelope is multiplied back in.
 6. Limiter, stereo linked: ceiling 1, 31 samples of lookahead with a smoothstep attack, 10 ms half-life release.
 7. Downsample with the same filter. Mix with the dry signal, then Width delays one whole side by 0.1 ms per %.
-8. Silence: once input and output have stayed below 2^-20 for 10 ms plus two 64-sample blocks, the envelope releases at half speed until sound returns.
+8. Silence: the plugin sleeps once whole quiet segments (input and output below 2^-20) add up to more than 10 ms plus 102 samples. While asleep the input passes untouched and undelayed, the envelopes fall one step per sample instead of two, and everything else stands still.
 
-Controls glide from their old to their new value across one whole host block. Drive gain, Color coefficients and Mix are computed at the borders of the segments in `Motion.h` and glide linearly between them. The level trim for low Drive is 1 / min(1, gain), and the minimum glides. The first segment after a reset starts at its end values. A new instance glides from the defaults.
+Controls glide from their old to their new knob position across one whole host block, also when Bypass switches on in that block. The position is a running float sum, advanced once per segment of `Motion.h`: v += (target - v) * n / samples left, and exactly the target at the last segment. Drive gain, Color coefficients and Mix are computed at the segment borders and glide linearly between them. The level trim for low Drive is 1 / min(1, gain), and the minimum glides.
+
+- Color moves at most 10 Hz per sample. This limit works on frequency / 2x rate in double precision.
+- Width glides in seconds and is multiplied by the sample rate at each sample, then rounded to a whole sample.
+- The first segment after a reset starts at its end values. A new instance glides from the defaults. Loading a state clears the audio state and starts at the loaded values.
+- The envelope division has a floor of 2^-23.
 
 ## Re-running
 
-In `work/vqa-ember/fat`, after `bash bld.sh` (private build): `qa.py "emb/PW Ember.vst3"` (mh-ableton-qa's table, 10 s), `ab.py` (held-out audio), `strt.py start 512` and `strt.py ramp 512` or `ramp 64` (fresh start and moving controls), `gapx.py` and `quiet.py` (silence), `cpu.py`. `lab.cpp` and `lab.py` are the model with a precision switch per stage.
+To test the shared build, copy its `PW Ember.vst3` into `work/vqa-ember/fatb/emb/` (never load it from `work/b`) and run `bash allb.sh` there, then `rnd.py`, `ms.py`, `nan.py` and `cpu.py` in the same folder.
+
+Check first that the reference processes audio at all: `python work/vqa-ember/probe3.py` from the project root must not report "output = input delayed by 0, max diff 0". On 2026-12-28, after a restart, Faturator passed its input through untouched, and every null test failed.
+
+In `work/vqa-ember/fat`, after `bash bld.sh` (private build): `qa.py "emb/PW Ember.vst3"` (mh-ableton-qa's table, 10 s), `ab.py` (held-out audio), `strt.py start 512` and `strt.py ramp 512` or `ramp 64` (fresh start and moving controls), `gapx.py`, `quiet.py` and `s2.py` (silence; SEED, W, C and M from the environment), `rnd.py` (random everything; SEED, NC for the number of cases, WG=1 to move Width too), `ms.py` (mono and state loading), `nan.py`, `cpu.py`. `all.sh` runs the main ones and prints only misses, in about 30 s. `../bypass_same_m.py Ember Faturator Drive .2 .8` tests Bypass and a control in one block. `lab.cpp` and `lab.py` are the model with a precision switch per stage.

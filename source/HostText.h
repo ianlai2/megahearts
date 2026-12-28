@@ -188,7 +188,8 @@ inline int integer(Engine& e, const S& group, const S& label, const S& hostName,
     c.hostName = hostName;
     c.toText = [](float v, int) { return S(juce::roundToInt(v)); };
     c.hostSteps = hi - lo + 1;
-    c.normText = [lo, hi](double t, int) { return S(int(std::floor(lo + t * (hi - lo) + .5))); };
+    // Single-precision ties, as in index(): 315 of 315 values around them match.
+    c.normText = [lo, hi](double t, int) { return S(lo + index(float(t), hi - lo + 1)); };
     return k;
 }
 // Hidden (non-host) control with a stable readable state ID "x.<group>.<label>".

@@ -36,6 +36,7 @@ struct Engine {
                                                        // host (VST3 stepCount = hostSteps-1); 0 = continuous
         juce::RangedAudioParameter* parameter=nullptr; // set by the processor, host or hidden
         std::atomic<float>* raw=nullptr;               // plain value, read with p()
+        std::atomic<float>* exact=nullptr;             // 0..1 value bit for bit as the host sent it, read with n()
     };
     std::vector<Control> controls;
     Control& at(int i) { return controls[size_t(i)]; }
@@ -49,6 +50,14 @@ struct Engine {
         return i;
     }
     float p(int i) const noexcept { const auto& c=controls[size_t(i)]; return c.raw ? c.raw->load(std::memory_order_relaxed):c.initial; }
+    // The 0..1 value of a control. The plain value is rounded to single precision and can
+    // lose the last bit, which a feedback loop multiplies; host controls keep the original.
+    float n(int i) const noexcept {
+        const auto& c=controls[size_t(i)];
+        if(c.exact) return c.exact->load(std::memory_order_relaxed);
+        if(c.toNorm) return c.toNorm(p(i));
+        return c.hi>c.lo ? float((double(p(i))-double(c.lo))/(double(c.hi)-double(c.lo))) : 0.f;
+    }
     // Sample rate of the last prepare(); safe to read from the editor (paint) thread.
     std::atomic<double> viewRate{48000.};
     // Extra buses, set by the processor for the duration of each process() call.
@@ -66,6 +75,11 @@ struct Engine {
     // True while the host renders faster than real time: an engine may wait for its worker.
     // Set before prepare() and before each block.
     bool offline=false;
+    // State that no control can hold, such as names: a tree of type "EXTRA", or an invalid one
+    // when there is nothing to save. loadExtraState() gets it back just before stateLoaded(),
+    // and an invalid tree when the state has none.
+    virtual juce::ValueTree extraState() const { return {}; }
+    virtual void loadExtraState(const juce::ValueTree&) {}
     // Called right before a state or patch changes the controls; stateLoaded() always follows,
     // on the same thread.
     virtual void stateLoading() {}
@@ -82,6 +96,9 @@ struct Engine {
     // One host block passed in bypass, without process(): move every control's motion to its
     // current value (Motion::block). No audio.
     virtual void bypassedBlock() {}
+    // Samples in the whole host block while process() gets only its first part (the segment in
+    // which Bypass switches on), else 0. Controls move across the whole block.
+    int hostBlock=0;
 };
 // Display text for control k, used by the editor knobs and by every visual readout,
 // so the two can never disagree. Uses the control's toText when set (the same

@@ -1,6 +1,6 @@
 # Orbit QA (Orbit.h against Phase Plant)
 
-Owners: mh-vqa-orbit for `OrbitStep.h` and this file; Codex for `Orbit.h` and `VisualOrbit.h`. Date: 2026-12-18.
+Owners: mh-vqa-orbit for `OrbitStep.h`, `OrbitDsp.h` and this file; Codex for `Orbit.h` and `VisualOrbit.h`. Date: 2026-12-18.
 
 ## Summary
 - **Host surface: matches.** 95 parameters on both sides, with the same names, order, defaults and value text, except one open Glide Time text regression from `HostText.h`.
@@ -59,7 +59,7 @@ This shows only that no host parameter makes Orbit produce sound from its defaul
 
 - Orbit's side is rendered by `orbittone`, an offline program that includes the live `Orbit.h`. It is not the VST3.
 - The step was identified from saw notes 45, 50, 57 and 69 at 48 and 96 kHz. 36 further held-out cases (saw and pulse, notes 33, 40, 53, 74, 86 and 98, all three rates) were run: 36 pass, with peaks from -132.5 to -127.3 dBFS.
-- The 25 % pulse misses by 5 to 12 dB, more at 96 kHz. A rounding difference in the pulse width would look like this; the cause was not confirmed.
+- The 25 % pulse misses because Orbit's Shape control cannot store that width exactly: it lands 1.5e-8 of a cycle off. A 75 % pulse is stored exactly and passes 9 of 9 cases (-129 to -131 dBFS peak). This is not an oscillator error.
 - The residual follows level: the chord and the Master Gain maximum case are louder and so are their residuals.
 
 ## What was changed to match
@@ -69,8 +69,8 @@ This shows only that no host parameter makes Orbit produce sound from its defaul
 - Glide time is `50*(exp(x*ln 101)-1)` ms.
 
 ## Not matched or not tested
-- Triangle and 25 % pulse miss the target, as described above.
-- Not compared with Phase Plant: unison, filters, drive, noise, wavetable, sampler, granular, LFOs, cross modulation, modulation matrix, glide, mono modes, the sound of macros and automation slots, pitch and mod wheel on a sounding patch, voice stealing, and more than one generator.
+- The triangle misses the target. The 25 % pulse misses through control rounding.
+- Not compared with Phase Plant in the plugin itself: unison, filters (see the next section for the header), drive, noise, wavetable, sampler, granular, LFOs, cross modulation, modulation matrix, glide, mono modes, the sound of macros and automation slots, pitch and mod wheel on a sounding patch, voice stealing, and more than one generator.
 - Orbit's saved state is its own format. It does not load Phase Plant presets.
 - Behaviour items O1-O4 and O6 in `Behavior-spec.md` are not done here.
 
@@ -100,6 +100,24 @@ The residual grows for low notes and high sample rates and looks like rounding n
 | saw | -124.5 / -144.5 | -126.4 / -144.9 | -127.6 / -145.9 |
 | pulse | -123.7 / -140.2 | -124.5 / -140.9 | -124.5 / -141.8 |
 
+## OrbitDsp.h: filter, envelope, unison, glide (not yet called by Orbit.h)
+Until `Orbit.h` calls these functions, the plugin still uses its older filter, envelope, unison and glide. The results here are for the header alone, tested by `work/orbitqa/dsp_test.cpp` and `dsp_null.py` against recordings of Phase Plant. No recorded data is in the header.
+
+| Part | Result at -120 dBFS peak |
+| --- | --- |
+| Filter, 7 types x 6 slopes at 1 kHz, used to find the design | 120 of 120 pass |
+| Filter, 51 held-out cases (random type, slope, cutoff, Q, gain; 3 rates) | 48 pass; misses -112, -112, -119 |
+| Envelope, 26 held-out cases (24 random in every setting, 3 rates) | 17 pass; worst miss -67, median of all -150 |
+| Unison layouts | Pitch within 0.002 cents, gain within 0.003, start phase within 0.001 cycle, on all 37 that could be compared. Not tested as an audio null. |
+| Glide | Law only. A Python model of the law is at about -60 dBFS RMS, so it misses the target. `Glide` itself was not run. |
+
+- **Filter:** trapezoidal state-variable sections without oversampling. Passes and shelves are Butterworth designs of order 2 x slope with the sharpest pair scaled by Q. Peak and notch are Butterworth designs turned into band filters. No fitted numbers.
+- **Envelope:** attack is `t^(e^-c)`. A falling curve is `(1-t)^(e^c)` for negative curves and an exponential for positive ones. After a note-off the level follows the faster of the decay towards sustain and the release from sustain. The misses come from last-bit rounding that builds up, mostly where a curve ends steeply.
+- **Unison:** nothing is random. Up to 8 voices, panned alternately left and right. Eight small detune offsets were measured and are stored as constants. Modes covered: balanced, even, linear, exponential. The "shepard" mode is not covered. The two layouts that could not be compared had voices missing from the recording's spectrum.
+- **Glide:** linear in semitones over a fixed time. Phase Plant updates it every 64 samples and ramps the frequency in between.
+- **Retriggered mono notes:** the old voice fades out over roughly 10 ms instead of stopping. The exact shape was not identified.
+- **Not measured: LFOs.** They can only be heard through a modulation route, whose saved form is unknown here. Guessed states have opened error windows on the user's screen, so none were tried.
+
 ## Robustness
 - Measured before the step was generated in code (same lookup): stress cases gave finite output: shape 0, phase and FM cross modulation, negative frequency, very high pitch.
 - CPU, also before that change: 8 voices x 3 saws x unison 7 renders 10 s in 1.7 s.
@@ -115,5 +133,7 @@ After the surface change, `orbitrender` was rebuilt against the final `Orbit.h`:
 | `work/orbitqa/preset_null.py` | Sound comparison (run from `work/orbitqa`) |
 | `work/orbitqa/mktab.py` | Writes the local test target `OrbitStepMeasured.h` (run from `work/orbitqa`) |
 | `work/orbitqa/f32.py`, `head.py` | Identify the design of `OrbitStep.h` |
+| `work/orbitqa/pp.py` | Phase Plant harness: edits state, renders, quits if a window opens |
+| `work/orbitqa/dsp_test.cpp`, `dsp_null.py` | Test `OrbitDsp.h` against the recordings |
 | `work/orbitqa/make_states.py` | Writes the saved-state pairs and nulls them through both VST3s |
 | `work/b-vqa-orbit/build.cmd` | Builds `orbitrender` and `orbittone` |

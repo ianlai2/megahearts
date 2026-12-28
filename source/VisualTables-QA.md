@@ -1,5 +1,7 @@
 # VisualTables.h QA (Imprint id 1, Prism id 4, Fold id 7)
 
+> **2026-12-19:** `Tables.h` and `VisualTables.h` were rewritten after this report. The current results are in `Tables-QA.md`; what follows describes the older version.
+
 Owner: mh-vqa-tables. Scope: `outputs/Source/VisualTables.h` only. `Tables.h`, `Editor.h` and `Engine.h` were read-only.
 
 ## Method

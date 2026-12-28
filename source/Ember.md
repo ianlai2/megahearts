@@ -4,4 +4,4 @@ Ember applies distortion relative to a decaying input peak. **Drive** raises sat
 
 ## Comparison with Faturator
 
-The plugin was compared with the reference as a built VST3 at 44.1, 48 and 96 kHz. With resting controls, 27 of 28 test settings differ by -120 dBFS peak or less, most of them by less than -130 dBFS; the remaining one reaches -95 dBFS on pink noise at 96 kHz. Some control moves during playback still differ more, above all a large Color jump at very small block sizes. Parameters, defaults and the 38-sample latency are the same. `Ember-QA.md` has the tables, the signal path and the known gaps.
+The plugin was compared with the reference as a built VST3 in an offline host, at 44.1 to 192 kHz. All 28 resting test settings differ by -130 dBFS peak or less. Single control moves, silence, Bypass, mono and state loading also stay below -120 dBFS. When all five controls jump at once, 3 of 330 random cases reach -114 to -118 dBFS for a few samples. Parameters, defaults and the 38-sample latency are the same. `Ember-QA.md` has the tables, the signal path and the known gaps.

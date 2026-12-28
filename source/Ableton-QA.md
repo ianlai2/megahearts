@@ -1,6 +1,6 @@
 # Ableton QA (mh-ableton-qa): INTERIM, NOT DONE
 
-Status 2026-12-18 22:44. **A first check inside Ableton Live 12.4.17 is done, for nine of the ten pairs.** It used the 13:27 build. Rounds 5 to 7 below come from an offline VST3 host (pedalboard 0.9.26); round 7 is the current one and uses the 22:31 build. Relay passes every offline check I run on it; no pair is confirmed in Live on a current build.
+Status 2026-12-19 00:25. **A first check inside Ableton Live 12.4.17 is done, for nine of the ten pairs.** It used the 13:27 build. Rounds 5 to 8 below come from an offline VST3 host (pedalboard 0.9.26); round 8 is the current one and uses the 00:00 build. Relay and Ember pass every offline check I run on them; no pair is confirmed in Live on a current build.
 
 ## Check in Ableton Live (13:27 build)
 
@@ -25,6 +25,71 @@ Setting A: Divide Split 2 = 0.45, Main Gain = 0.6, Main Mix = 0.7; Drift Amount 
 
 **Live and the offline host agree.** The same input and settings were run in both. For every pair the ours-against-reference residual in Live is the same as offline (within 0.1 dB, except Imprint, 2 to 11 dB apart but always below -130). Divide, Drift, Contour, Relay and Vertex give sample-identical files in both hosts, on both sides, at 44.1 and 96 kHz. So the offline tables are a fair stand-in for Live on effect pairs. Small host differences: our Fold (-108 dBFS or lower) and Imprint (-127 or lower), kHs Shaper Table (-104.5 at 96 kHz), and kHs Filter Table (-52 at 96 kHz, cause unknown; at 44.1 kHz it is identical).
 
+
+## Round 8 (Dec 19, 00:00 build, offline host, not Live)
+
+| Pair | Build | Params ours/ref | Name/default/text mismatches | Latency ours/ref | Audible settings passing | Worst residual dBFS per rate (44.1 / 48 / 96) | Worst input | Audio | Overall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Contour / Carve EQ | 12-19 00:04 98d0a1a49cdd | 5/5 | 0/0/0 | 0/0 | 9/9 | -144.5 / -150.5 / -144.5 | drums (default) | flat only | FAIL (shaped curves) |
+| Divide / Multipass | 12-19 00:04 89a4bbc36381 | 180/180 | 0/0/0 | 0/0 | 31/32 | -119.3 / -119.9 / -120.4 | drums (rand9) | FAIL | FAIL |
+| Drift / Disperser | 12-19 00:04 bb86780d0957 | 6/6 | 0/0/0 | 0/0 | 20/20 | -132.4 / -131.4 / -131.4 | pink (amount=1.0) | PASS | PASS |
+| Ember / Faturator | 12-19 00:04 cd5b64be6433 | 7/7 | 0/0/0 | 38/38 | 25/25 | -132.4 / -130.5 / -130.5 | drums (color=0.5) | PASS | PASS |
+| Fold / kHs Shaper Table | 12-19 00:04 fd2faf62d116 | 10/10 | 0/0/0 | 3/3 | 6/23 | -94.0 / -80.9 / -80.9 | sweep (drive=1.0) | FAIL | FAIL |
+| Imprint / kHs Convolver | 12-19 00:04 b7ad573bc1e0 | 9/9 | 0/0/0 | 64/64 | 18/20 | -81.9 / -82.1 / -81.0 | pink (rand6) | FAIL | FAIL |
+| Orbit / Phase Plant | 12-19 00:04 bf7dd4f85b58 | 95/95 | 0/0/0 | 0/0 | 1/1 | exact / exact / exact | midi (default) | silent at default; see sound test | NOT PROVEN |
+| Prism / kHs Filter Table | 12-19 00:04 7d2a39e23ee8 | 7/7 | 0/0/0 | 0/0 | 2/23 | -29.1 / -28.4 / -18.4 | drums (rand4) | FAIL | FAIL |
+| Relay / Snap Heap | 12-19 00:04 82153aa1cf8c | 175/175 | 0/0/0 | 0/0 | 19/19 | -138.5 / -138.5 / -138.5 | drums (rand0) | PASS | PASS |
+| Vertex / Slice EQ | 12-19 00:04 0cc9cfd59768 | 199/199 | 0/0/0 | 15/15 | 15/15 | -126.4 / -126.4 / -126.4 | pink (rand11) | PASS | PASS |
+
+The table covers settled sound at block size 512; "PASS" there says nothing about moving controls.
+
+**Start of playback and moving controls** (start: worst residual in dBFS at blocks of 64 / 100 / 512, one control set before the first block, Bypass left out; jumps: audible changes passing)
+
+| Pair | Start 64 / 100 / 512 | Start | Jumps at 64 | Jumps at 512 | What still fails |
+| --- | --- | --- | --- | --- | --- |
+| Divide | -132.4 / -132.4 / -130.5 | PASS | 46/46 | 46/46 | nothing |
+| Relay | -144.5 / -138.5 / -136.5 | PASS | 30/30 | 30/30 | nothing |
+| Ember | -134.9 / -134.9 / -134.9 | PASS | 11/11 | 11/11 | nothing |
+| Imprint | -126.4 / -126.4 / -126.4 | PASS | 7/7 | 7/7 | nothing |
+| Drift | -138.5 / -138.5 / -136.5 | PASS | 7/7 | 6/7 | Frequency jump to maximum at 512 (-114.0) |
+| Fold | -115.2 / -113.4 / -117.7 | FAIL | 16/16 | 16/16 | start: Bias only |
+| Contour (flat) | -120.4 / -120.4 / -112.5 | FAIL | 2/3 | 2/3 | start: Gain at 512; Gain jump to +30 dB (-108.4) |
+| Vertex (no filters on) | -120.4 / -120.4 / -112.5 | FAIL | 4/5 | 4/5 | same as Contour |
+| Prism | -42.1 / -42.1 / -42.1 | FAIL | 0/11 | 0/11 | its settled sound is already off; moving a control adds nothing visible |
+| Orbit | not tested | - | not tested | not tested | silent at default |
+
+**The start-of-playback fault is gone on all seven pairs.** What is left there is 2 to 8 dB over the bar, or Prism's known sound error.
+
+**Extra tests**
+
+| Test | Round 7 | Round 8 |
+| --- | --- | --- |
+| Divide main and five aux outputs | 45/45 | 45/45, worst -147.0 |
+| Vertex with filters on, 27 random cases | 25/27 | 25/27, same two misses, worst -107.8 |
+| Contour shaped curves, 36 cases (6 are flat) | 9/36, worst -101.8 | 19/36, worst -107.3 |
+| Orbit sine, saw, 50 % pulse | PASS | PASS, worst -122.9 |
+| Orbit triangle | FAIL | FAIL, -100.7 to -105.7 (same) |
+| Orbit 25 % and 75 % pulse, width as asked | not run | FAIL, -16.5 to -23.8 |
+| The same, Phase Plant set to the width Orbit can store | not run | PASS, worst -122.9 |
+
+**Orbit's Shape is rounded to steps of 0.001 in the VST3.** A 25 % pulse becomes 25.04 % and a 75 % pulse 74.96 %. The oscillator itself is right. Orbit-QA.md measured -108 to -115 with a standalone program, which does not go through this rounding. Other controls that are not host parameters may be rounded too; not checked.
+
+Settled sound against round 7: Ember 25/25 (was 24/25), Fold 6/23 (was 4/23). Divide (rand9, -119.3), Imprint (18/20) and Prism (2/23) are unchanged.
+
+## Ember and Orbit again (22:46 build, offline host, not Live)
+
+Only Ember and Orbit were re-run; round 7 stands for the other eight.
+
+| Pair | Test | Round 7 | Now |
+| --- | --- | --- | --- |
+| Ember / Faturator | Host list, latency | match, 38/38 | match, 38/38 |
+| | Settled settings, 44.1/48/96 kHz | 24/25 | 25/25, worst -128.9 |
+| | Start of playback, blocks 64/100/512 | FAIL | PASS, worst -131.9 |
+| | Control jumps, blocks 64 and 512 | 9/11, 9/11 | 11/11, 11/11 |
+| Orbit / Phase Plant, with sound | Sine, saw, pulse | PASS, worst -122.9 | same |
+| | Triangle | FAIL, -100.7 to -105.7 | same |
+
+**Ember is the second pair, after Relay, to pass every offline check I run on it.** Near-silent input and controls changed during silence are not among them; the owner lists those as open.
 
 ## Round 7 (22:31 build, offline host, not Live)
 
@@ -173,7 +238,7 @@ Every reference effect has a MIDI (event) input. Carve EQ, Slice EQ, Snap Heap a
 
 ## Still to do
 
-1. Round 8 on the next build (Ember changed again at 22:37).
+1. Round 9 when there is new sound code.
 2. Start-of-playback and jump tests for Orbit with sound, and for Vertex and Contour with filters or shaped curves.
 3. Seen in Live: Multipass shows an "MPE" badge and Divide did not. Compare that badge on all ten pairs, and re-check the buses.
 4. In Live: automation that pushes Split 2 past Split 3 on Divide and Multipass; does Live mark the control as overridden?

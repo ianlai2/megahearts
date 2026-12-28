@@ -45,6 +45,7 @@ struct PatchLibrary final : Component, ListBoxModel {
         source.onChange=[this]{if(source.getSelectedId()>0)go(source.getSelectedId()-1);};
         auto field=[&](TextEditor& f,int x,int y,int w,S hint,int max){
             addAndMakeVisible(f); f.setBounds(x,y,w,31);
+            f.setJustification(Justification::centredLeft);
             f.setTextToShowWhenEmpty(hint,panel.muted); f.setInputRestrictions(max);
             f.setColour(TextEditor::backgroundColourId,panel.tile);
             f.setColour(TextEditor::textColourId,panel.fg);
@@ -236,8 +237,13 @@ struct PatchLibrary final : Component, ListBoxModel {
                 auto dest=base.getChildFile("Default.pwp");
                 if(id==2){say(dest.deleteFile()?"Factory default restored":"Cannot reset default");return;}
                 if(id!=1||!f.existsAsFile()||f.getSize()>4000000)return;
-                const auto xml=f.loadFileAsString();
-                if(!ValueTree::fromXml(xml).hasType(panel.dev.state.state.getType())){say("Incompatible preset");return;}
+                auto xml=f.loadFileAsString();
+                auto state=ValueTree::fromXml(xml);
+                if(!state.hasType(panel.dev.state.state.getType())){say("Incompatible preset");return;}
+                if(panel.dev.id==6){
+                    static_cast<const Orbit&>(panel.e).patchBend(state,false);
+                    xml=state.toXmlString();
+                }
                 say(base.createDirectory().wasOk()&&dest.replaceWithText(xml)?"Default saved for new instances":"Cannot set default");
             });return;
         }
@@ -258,6 +264,7 @@ struct PatchLibrary final : Component, ListBoxModel {
         auto p=rows[size_t(i)];
         if(!p.file.existsAsFile()||p.file.getSize()>4000000){say("Preset unavailable");return;}
         auto before=panel.dev.snapshot(), v=ValueTree::fromXml(p.file.loadFileAsString());
+        if(panel.dev.id==6)static_cast<const Orbit&>(panel.e).patchBend(v,true);
         if(!panel.dev.apply(v)){say("Incompatible preset");return;}
         panel.record(before);selected=p.file;
         panel.dev.state.state.setProperty("presetName",p.name,nullptr);
@@ -282,6 +289,7 @@ struct PatchLibrary final : Component, ListBoxModel {
         patch.setProperty("presetDescription",description.getText().trim(),nullptr);
         patch.setProperty("presetTags",tags.getText().trim(),nullptr);
         if(write){
+            if(panel.dev.id==6)static_cast<const Orbit&>(panel.e).patchBend(patch,false);
             auto dir=folders[folder];
             if(!writable(dir)||dir.createDirectory().failed()){say("Select a writable User folder.");return;}
             auto f=dir.getChildFile(name+".pwp");
@@ -347,6 +355,7 @@ void installPresetUI(){
                 ValueTree init(before.getType());
                 for(auto* p:dev.getParameters())if(auto* r=dynamic_cast<RangedAudioParameter*>(p))
                     init.appendChild(ValueTree("PARAM",{{"id",r->paramID},{"value",r->convertFrom0to1(r->getDefaultValue())}}),nullptr);
+                if(dev.id==6)static_cast<const Orbit&>(e).patchBend(init,true);
                 if(dev.apply(init)){record(before);hint="Initial settings";refreshPresetUI();}
                 else hint="Could not initialize preset";
             };

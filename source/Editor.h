@@ -116,6 +116,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         }
         setWantsKeyboardFocus(true);
         installPresetUI();
+        installTableBrowser();
         startTimerHz(25);
     }
     ~Panel()override{stopTimer();nav.setModel(nullptr);finish();}
@@ -126,6 +127,8 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     #include "EditorSlots.h"
     #include "EditorModulation.h"
     #include "EditorFilters.h"
+    // Owned by mh-tables-2: browser for tables and impulses (Imprint, Prism, Fold).
+    #include "TableBrowser.h"
     // Sources first, then lanes or bands, mixing, macros, modulators and automation.
     // Groups that are not listed (lanes, bands) keep their own order in the middle.
     static int pageRank(const S& page){
@@ -152,14 +155,6 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     bool split()const{return isEQ()&&!equaliser().linked();}   // channels are edited separately
     int field(int j,Equalizer::Field f)const{return Equalizer::ctl(j,f);}
     float bandFreq(int j)const{return float(dev.id==0?Equalizer::thirdOctave(j):Equalizer::bandHz(e.p(field(j,Equalizer::Freq)),e.p(Equalizer::Offset)));}
-    // Text fields show their text in the middle of the box, not at its top.
-    bool fieldsCentred=false;
-    static void centreFields(Component& parent){
-        for(auto* child:parent.getChildren()){
-            if(auto* t=dynamic_cast<TextEditor*>(child))t->setJustification(Justification::centredLeft);
-            else centreFields(*child);
-        }
-    }
     void remember(){record(dev.snapshot());}
     void record(ValueTree before){
         if(back.size()>=50)back.erase(back.begin());
@@ -170,13 +165,13 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         to.push_back(dev.snapshot());dev.apply(from.back());from.pop_back();rackTick();hint={};
     }
     bool isInterestedInFileDrag(const StringArray& paths)override{
-        return paths.size()==1&&(((dev.supportsFile()||isEQ())&&paths[0].endsWithIgnoreCase(".wav"))||paths[0].endsWithIgnoreCase(".pwp"));
+        return paths.size()==1&&(((dev.supportsFile()||isEQ())&&paths[0].endsWithIgnoreCase(".wav"))||(TableBrowser::offered(dev.id)&&paths[0].endsWithIgnoreCase(".flac"))||paths[0].endsWithIgnoreCase(".pwp"));
     }
     void filesDropped(const StringArray& paths,int,int)override{if(isInterestedInFileDrag(paths))read(File(paths[0]));}
     void read(File f){
         if(!f.existsAsFile())return;
         if(f.hasFileExtension("wav")&&isEQ()){referenceFrom(f);repaint();return;}
-        if(f.hasFileExtension("wav")&&dev.supportsFile()){
+        if((f.hasFileExtension("wav")||(f.hasFileExtension("flac")&&TableBrowser::offered(dev.id)))&&dev.supportsFile()){
             AudioFormatManager manager;manager.registerBasicFormats();
             std::unique_ptr<AudioFormatReader> r(manager.createReaderFor(f));
             if(!r||r->lengthInSamples<1||r->sampleRate<8000||r->sampleRate>384000){hint="Unsupported WAV";return;}
@@ -185,7 +180,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         if(f.getSize()>4000000){hint="Patch too large";return;}
         // Only a patch that loads becomes an undo step; a rejected one keeps Redo.
         auto before=dev.snapshot();
-        bool ok=dev.apply(ValueTree::fromXml(f.loadFileAsString()));
+        bool ok=dev.apply(dev.presetTree(ValueTree::fromXml(f.loadFileAsString()),true));
         if(ok)record(before);
         hint=ok?"Loaded "+f.getFileName():"Incompatible patch for "+dev.getName();repaint();
     }
@@ -196,13 +191,14 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             if(!self)return;
             auto f=ch.getResult();if(f==File{})return;
             if(kind!=2)self->read(f);
-            else self->hint=f.withFileExtension(".pwp").replaceWithText(self->dev.snapshot().toXmlString())?"Saved "+f.getFileName():"Unable to save patch";
+            else self->hint=f.withFileExtension(".pwp").replaceWithText(self->dev.presetTree(self->dev.snapshot(),false).toXmlString())?"Saved "+f.getFileName():"Unable to save patch";
         });
     }
     // Divide and Relay: the host list has reserved "Unused" parameters and both wheels twice,
-    // as the references do. The editor leaves out the reserved ones and the second pair.
+    // as the references do. The editor leaves out the reserved ones and the second pair,
+    // and Drift's parameter without a function, which is there only to match the host list.
     bool spare(const Engine::Control& c)const{
-        return isRack()&&(c.label.startsWith("Unused")||c.hostName.startsWith("MIDI > "));
+        return c.id=="please_ignore"||isRack()&&(c.label.startsWith("Unused")||c.hostName.startsWith("MIDI > "));
     }
     void choose(int index){
         dev.page=jlimit(0,pages.size()-1,index);
@@ -231,7 +227,6 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     void timerCallback()override{
         rackTick();
         refreshPresetUI();
-        if(patches&&!fieldsCentred){centreFields(*patches);fieldsCentred=true;}   // the browser is made when first opened
         int w=dev.head.load();
         for(int j=0;j<N;j++)scratch[j]=dev.audio[(w+j)%N].load(std::memory_order_relaxed);
         analyse(levels);
@@ -295,7 +290,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     float norm(float freq)const{return std::log(freq/viewLo)/std::log(viewHi/viewLo);}
     int graphWidth()const{return plot.getWidth()-(isEQ()?54:28);}   // the EQs keep the gain labels clear
     float xAt(float freq)const{return plot.getX()+14+norm(freq)*graphWidth();}
-    float dbPixels()const{return (dev.id==0?4.65f:2.8f)*viewZoom;}
+    float dbPixels()const{return (dev.id==0?4.4f:2.8f)*viewZoom;}
     float yAt(float db)const{return plot.getCentreY()-(db-viewDb)*dbPixels();}
     float fracAt(int x)const{return jlimit(0.f,1.f,(x-plot.getX()-14)/float(graphWidth()));}
     float dbAt(int y)const{return viewDb+(plot.getCentreY()-y)/dbPixels();}
@@ -448,9 +443,10 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             text(g,f<1000?S(f):S(f/1000)+"k",{x-15,bottom-19,30,17},11,muted,Justification::centred);
         }
         if(isEQ()){
-            int step=48;for(int v:{24,12,6,3,2,1})if(v*dbPixels()>=24)step=v;
-            for(int d=-60;d<=60;d+=step){
-                if(d%step)continue;
+            // Contour's bands end at 16 dB, so its axis does too.
+            const int top=dev.id==0?16:60;int step=dev.id==0?16:48;
+            for(int v:dev.id==0?std::array<int,6>{8,4,2,1,1,1}:std::array<int,6>{24,12,6,3,2,1})if(v*dbPixels()>=24)step=v;
+            for(int d=-(top/step)*step;d<=top;d+=step){
                 int y=int(yAt(float(d)));if(y<plot.getY()+8||y>bottom-28)continue;
                 g.setColour(Colour(0xff1c2128));g.drawHorizontalLine(y,float(plot.getX()),float(plot.getRight()-30));
                 text(g,d>0?"+"+S(d):S(d),{plot.getRight()-30,y-8,28,16},11,muted,Justification::centredRight);
@@ -522,7 +518,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         text(g,"PRISM   /   WORKS",{21,72,140,28},13,muted,Justification::centredLeft,true);
         if(dev.supportsFile()){
             S wave=dev.fileName();
-            text(g,wave.isEmpty()?"Drop a WAV here":(File(wave).existsAsFile()?"":"Missing   /   ")+File(wave).getFileName(),{356,72,468,28},14,muted);
+            text(g,wave.isEmpty()?"Drop a WAV here":(File(wave).existsAsFile()?"":"Missing   /   ")+File(wave).getFileName(),{TableBrowser::offered(dev.id)?446:356,72,TableBrowser::offered(dev.id)?380:468,28},14,muted);
         }else if(isEQ()){
             text(g,!split()?"LINKED":equaliser().midSide()?"A   MID       B   SIDE":"A   LEFT       B   RIGHT",{572,72,358,28},13,muted,Justification::centredRight);
         }else text(g,dev.id==2?"GROUP DELAY   /   Drag to tune":"SIGNAL PATH",{194,72,470,28},13,muted);
@@ -908,6 +904,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         repaint();
     }
     bool keyPressed(const KeyPress& key)override{
+        if(tableBrowser&&tableBrowser->isVisible()&&tableBrowser->keyPressed(key))return true;
         if(modKey(key))return true;
         if(presetKey(key))return true;
         auto mods=key.getModifiers();

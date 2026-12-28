@@ -120,11 +120,21 @@ struct Hidden final : AudioProcessorParameter::Listener {
     void parameterValueChanged(int,float v)override{raw.store(param->convertFrom0to1(v));if(changed)changed(v);}
     void parameterGestureChanged(int,bool on)override{if(gesture)gesture(on);}
 };
+// Keeps the 0..1 value of a host parameter exactly as it was set (see Engine::n).
+struct HostValue final : AudioProcessorParameter::Listener {
+    RangedAudioParameter& param;
+    std::atomic<float> exact;
+    explicit HostValue(RangedAudioParameter& p):param(p),exact(p.getValue()){param.addListener(this);}
+    ~HostValue()override{param.removeListener(this);}
+    void parameterValueChanged(int,float v)override{exact.store(v,std::memory_order_relaxed);}
+    void parameterGestureChanged(int,bool)override{}
+};
 extern S pwDefaultPreset;
 struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     int id;
     std::unique_ptr<Engine> eng;
     State state;
+    std::vector<std::unique_ptr<HostValue>> hostValues;   // after state: released before its parameters
     static constexpr int fftN=4096;
     std::array<std::atomic<float>,fftN> audio{};
     std::atomic<int> head{0};
@@ -224,7 +234,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
                 c.parameter=hidden.back()->param.get();c.raw=&hidden.back()->raw;
                 hidden.back()->changed=[this,k](float v){if(!linking())if(int n=automationSlot(k))link(slotParam[size_t(n)],v);};
                 hidden.back()->gesture=[this,k](bool on){if(int n=automationSlot(k)){if(on)slotParam[size_t(n)]->beginChangeGesture();else slotParam[size_t(n)]->endChangeGesture();}};
-            }else{c.parameter=state.getParameter(paramID(c,k));c.raw=state.getRawParameterValue(paramID(c,k));}
+            }else{c.parameter=state.getParameter(paramID(c,k));c.raw=state.getRawParameterValue(paramID(c,k));if(c.parameter){hostValues.push_back(std::make_unique<HostValue>(*c.parameter));c.exact=&hostValues.back()->exact;}}
             if(c.bypass&&!c.hidden)bypassParam=c.parameter;
             if(c.hostName.startsWith("Automation slot "))if(int n=c.hostName.substring(16).getIntValue();n>=1&&n<=64){
                 slotParam[size_t(n)]=c.parameter;slotAt[size_t(c.parameter->getParameterIndex())]=n;c.parameter->addListener(this);
@@ -237,7 +247,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         // A preset set as the default applies to new instances, before host recall.
         File start=pwDefaultPreset.isNotEmpty()?File(File::isAbsolutePath(pwDefaultPreset)?pwDefaultPreset:S())
             :File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("Prism Works").getChildFile(names[id]).getChildFile("Default.pwp");
-        if(start.existsAsFile()&&start.getSize()<=4000000)apply(ValueTree::fromXml(start.loadFileAsString()));
+        if(start.existsAsFile()&&start.getSize()<=4000000)apply(presetTree(ValueTree::fromXml(start.loadFileAsString()),true));
     }
     ~Processor()override{for(auto* p:slotParam)if(p)p->removeListener(this);}
     bool supportsFile()const{return id==1||id==4||id==6||id==7;}
@@ -247,7 +257,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         ScopedLock guard(fileLock);
         wave=path;
         File f;
-        if(File::isAbsolutePath(path)&&path.endsWithIgnoreCase(".wav"))f=File(path);
+        if(File::isAbsolutePath(path)&&(path.endsWithIgnoreCase(".wav")||(id!=6&&path.endsWithIgnoreCase(".flac"))))f=File(path);
         eng->loadFile(f.existsAsFile()?f:File());
     }
     const S getName() const override{return S("PW ")+names[id];}
@@ -262,7 +272,9 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     void prepareToPlay(double sr,int n)override{
         eng->offline=isNonRealtime();
         rate=sr;eng->viewRate.store(sr);eng->prepare(sr,std::max(n,1));setLatencySamples(eng->latency());
-        bypassDelay.setSize(2,std::max(64,eng->latency()+1));   // room for a latency that changes later
+        // Room for a latency that changes while playing: Vertex's Oversample, Prism's Phase.
+        delayRoom=std::max(std::max(64,eng->latency()+1),id==4?tablefx::Designer::half(sr)+1:0);
+        bypassDelay.setSize(2,delayRoom);
         bypassDelay.setSize(2,eng->latency()+1,false,false,true);bypassDelay.clear();bypassPos=0;
         firstBlock=true;maxBlock=std::max(n,1);headMidi.ensureSize(4096);
         side.setSize(2,std::max(n,1));monoRight.setSize(1,std::max(n,1));sideActive=false;
@@ -307,7 +319,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
     //   delay starts empty, so `latency` samples of silence come first.
     // - Switching off: processed from the first sample, by an engine that starts from reset.
     bool bypassed=false,firstBlock=true;
-    int maxBlock=1;
+    int maxBlock=1,delayRoom=1;
     MidiBuffer headMidi;
     void dry(Buffer b){
         const int size=bypassDelay.getNumSamples();
@@ -334,7 +346,9 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
             head=n/((n+63)/64);
             headMidi.clear();headMidi.addEvents(midi,0,head,0);
             Buffer part(b.getArrayOfWritePointers(),2,head);
+            eng->hostBlock=n;
             eng->process(part,headMidi,bpm);
+            eng->hostBlock=0;
             bypassDelay.clear();bypassPos=0;bypassed=true;
         }else eng->bypassedBlock();
         if(head<n&&id!=6)dry(Buffer(b.getArrayOfWritePointers(),2,head,n-head)); // Orbit: already silent
@@ -364,8 +378,9 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
             meter[slot].store(std::max(v,float(meter[slot].load()*exp(-n*4./rate.load()))));
         };
         for(int c=0;c<2;c++)peak(c,b.getMagnitude(c,0,n));
-        // Vertex: the Oversample setting changes the latency while running, as on the reference.
-        if(const int now=eng->latency();now!=getLatencySamples()&&now<64){
+        // Vertex's Oversample and Prism's Phase change the latency while running, as on the
+        // references. Tell the host, and restart the Bypass delay at the new length.
+        if(const int now=eng->latency();now!=getLatencySamples()&&now<delayRoom){
             bypassDelay.setSize(2,now+1,false,false,true);bypassDelay.clear();bypassPos=0;setLatencySamples(now);
         }
         render(b,midi,bpm,bypass);
@@ -411,6 +426,15 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         for(int k=0;k<int(eng->controls.size());k++)if(auto* m=macro(k))if(auto t=m->custom();t.isNotEmpty())
             titles.appendChild(ValueTree("MACRO",{{"id",paramID(eng->controls[size_t(k)],k)},{"name",t}}),nullptr);
         if(titles.getNumChildren())v.appendChild(titles,nullptr);
+        if(auto extra=eng->extraState();extra.hasType("EXTRA"))v.appendChild(extra,nullptr);
+        return v;
+    }
+    // Preset files only, not host sessions or undo steps: Orbit handles Bend Range itself when a
+    // preset is read (loading) or written. Every other plugin gets its tree back untouched.
+    ValueTree presetTree(ValueTree v,[[maybe_unused]] bool loading)const{
+#if defined(PW_ORBIT_DSP1)
+        if(id==6&&v.hasType(state.state.getType()))static_cast<const Orbit&>(*eng).patchBend(v,loading);
+#endif
         return v;
     }
     bool apply(ValueTree v){
@@ -422,6 +446,8 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         if(maps.isValid())copy.removeChild(maps,nullptr);
         auto titles=copy.getChildWithName("MACROS");
         if(titles.isValid())copy.removeChild(titles,nullptr);
+        auto extra=copy.getChildWithName("EXTRA");
+        if(extra.isValid())copy.removeChild(extra,nullptr);
         // Patches from before the "MIDI" stand-in parameter was removed still list it.
         auto old=copy.getChildWithProperty("id","midi");
         if(old.isValid())copy.removeChild(old,nullptr);
@@ -437,6 +463,10 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
             if(!a.hasProperty("value")||!std::isfinite(float(a["value"]))||!hostIDs.contains(pid)||seen.contains(pid))return false;
             seen.add(pid);
         }
+#if defined(PW_ORBIT_DSP1)
+        // Older Orbit states: move hidden values to the new control ranges. h is our own copy.
+        if(id==6&&h.isValid())static_cast<const Orbit&>(*eng).upgradeHidden(h);
+#endif
         learning=-1;
         for(auto& t:slotTarget)t=-1;
         for(auto& c:ccOf)c=-1;
@@ -467,6 +497,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         }
         if(renamed)updateHostDisplay(ChangeDetails().withParameterInfoChanged(true));
         setFile(v["sourceWav"].toString());
+        eng->loadExtraState(extra);
         eng->stateLoaded();
         return true;
     }
@@ -510,5 +541,24 @@ float pwControl(juce::AudioProcessor* p,int k,float set){
     auto* q=d->eng->controls[size_t(k)].parameter;
     if(set>=0)q->setValueNotifyingHost(set);
     return q->getValue();
+}
+// Any control, hidden ones included: "group/label", its ID in saved states, and its plain value.
+juce::String pwControlName(juce::AudioProcessor* p,int k){
+    auto* d=dynamic_cast<pw::Processor*>(p);if(!d||!juce::isPositiveAndBelow(k,int(d->eng->controls.size())))return {};
+    auto& c=d->eng->controls[size_t(k)];return c.group+"/"+c.label;
+}
+juce::String pwControlID(juce::AudioProcessor* p,int k){
+    auto* d=dynamic_cast<pw::Processor*>(p);if(!d||!juce::isPositiveAndBelow(k,int(d->eng->controls.size())))return {};
+    return pw::paramID(d->eng->controls[size_t(k)],k);
+}
+// Divide and Relay: adds two slots to the first lane and groups them when `name` is given.
+// Returns the name of that lane's first group, "-" when there is none.
+juce::String pwRackGroup(juce::AudioProcessor* p,const juce::String& name){
+    auto* d=dynamic_cast<pw::Processor*>(p);auto* r=d?dynamic_cast<Rack*>(d->eng.get()):nullptr;if(!r)return "-";
+    if(name.isNotEmpty()){r->insertSlot(0,0,1);r->insertSlot(0,1,1);r->makeGroup(0,0,2,name);}
+    const auto g=r->groups(0);return g.empty()?juce::String("-"):g[0].name;
+}
+float pwControlPlain(juce::AudioProcessor* p,int k){
+    auto* d=dynamic_cast<pw::Processor*>(p);return d&&juce::isPositiveAndBelow(k,int(d->eng->controls.size()))?d->eng->p(k):-1.f;
 }
 void pwRenameMacro(juce::AudioProcessor* p,int k,const juce::String& name){if(auto* d=dynamic_cast<pw::Processor*>(p))d->renameMacro(k,name);}

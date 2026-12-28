@@ -12,7 +12,7 @@ The parameters your host can automate are the same as those of the installed ref
 * **Split 1–4 Frequency** (Divide only), from 60 Hz to 12 kHz.
 * **Macro 1–8**, two LFOs, two envelopes, 64 automation slots, the wheel and pitch-tracking parameters, **Main Gain**, **Main Mix**, **Bypass** and, in Divide, **Output Mode**.
 
-Everything else is part of the plugin's own design, so it is internal state: it is saved with your project and you can edit it in the editor, but the host does not see it as automation. This includes the slot effects, the lane order, the Relay routing links, the Divide band switches, the modulation matrix, the input trim and the output ceiling. To automate any of these, route a macro or an automation slot to it in the matrix.
+Everything else is part of the plugin's own design, so it is internal state: it is saved with your project and you can edit it in the editor, but the host does not see it as automation. This includes the slot effects and their order, the Relay routing links, the Divide band switches, the modulation routes, the input trim and the output ceiling. To automate one of the controls that accept modulation, route a macro or an automation slot to it.
 
 ## Crossover (Divide)
 
@@ -24,7 +24,7 @@ Neighbouring splits can never cross. They always stay at least 1.4 % of the full
 
 ## Lanes
 
-Each lane has three effect slots in series, or in reverse order if you choose **C B A**. **Mix** blends the slot effects with the lane's input. Gain and Pan come after the effects and always act on the whole lane signal.
+Each lane holds up to eight effect slots in series. You can add, remove, move and copy slots, also between lanes. A moved slot keeps its sound and its modulation routes; a copy starts clean and has no routes. A slot that is switched off passes its input. Neighbouring slots can form a group with a name; a group can be folded, moved, copied and removed as one, and does not change the sound. **Mix** blends the slot effects with the lane's input. Gain and Pan come after the effects and always act on the whole lane signal.
 
 * **Gain** runs from silence to +10 dB, with 0 dB at about 73 % of the travel.
 * **Pan** uses an equal-power law. The centre is exactly unity, and each hard side is 3.01 dB louder than the centre.
@@ -50,7 +50,15 @@ Excluded lanes (muted, or not soloed while another lane is soloed) drop out of t
 
 ## Modulation
 
-The **Matrix** pages hold twelve assignments. Each one takes a source, a lane, a target and a depth, and several assignments to the same target add together. The sources are the macros, the two LFOs, the two envelopes, the two input followers and the 64 automation slots.
+There are up to 64 modulation routes. Each one connects a source to a control with an amount from −100 to 100 %, and several routes to the same control add together. The sources are the macros, the two LFOs, the two envelopes, the two input followers and the 64 automation slots. The targets are lane Gain, Pan, Mix and band Post, every slot's Amount, Color and Mix, Main Gain, Main Mix, Input, the splits, and the continuous LFO and ENV controls.
+
+* **Amount** moves the control by that share of its range when the source is at full value.
+* **Curve** bends the source: `s` becomes `|s|^(2^(−3 × curve))` with its sign kept. At 0 % it is a straight line.
+* **Low** and **High** limit the part of the source's range that is used. They are our own addition and do nothing at 0 and 100 %.
+
+Each LFO and ENV has a **Range** (Unipolar, Bipolar, Inverted) and a **Trigger** mode. Auto follows the host's Retrigger setting on the LFOs and runs the normal cycle on the envelopes. Never ignores the input on the LFOs, and lets the envelopes start once and then hold. Always restarts from zero at each trigger. Legato restarts an LFO only after at least 0.1 s of quiet, and sends an envelope that is still sounding straight to its sustain level.
+
+Projects saved with the earlier version, which had three slots per lane and a twelve-row matrix, are converted when they load.
 
 * **LFO**: free-running from 0.1 to 50 Hz, or synced to the host tempo as a fraction of a note. Shapes are sine, triangle, square, saw, smooth noise and stepped noise. **Retrigger** restarts the cycle when the input rises above **Threshold**.
 * **ENV**: follows the input in **Peak** or **RMS** mode. The envelope source runs an attack/decay/sustain/release cycle each time the input rises above **Threshold**. **Depth** goes up to 300 %.

@@ -7,13 +7,18 @@ Peak differences in dBFS, bar -120. Black-box measurements on the built VST3s in
 | Host parameters: 6, names, order, defaults, text at 2001 points each, step counts (Amount has 33) | 0 differences |
 | Reported latency | 0 on both |
 | 14 settings at 44.1, 48 and 96 kHz, with sweep, noise and impulse | 42 of 42 pass, worst -128.9 |
-| Jumps of Frequency, Pinch and Amount during playback, blocks of 64, 100 and 512 | 35 of 36 pass |
+| Jumps of Frequency, Pinch and Amount during playback, blocks of 64, 100 and 512 | 36 of 36 pass, worst -135.0 |
+| Jumps of Frequency to 0.6 and to maximum, and of Pinch to maximum, during playback and before the first block, 48 and 96 kHz | all pass, worst -144.5; before the first block nearly all are bit-identical |
+| A control and Bypass changing in the same block, on and then off, 48 and 96 kHz, blocks of 100 and 512 | 9 of 9 pass |
+| Loading a state with another Frequency during playback | bit-identical |
 
-The one failure is Frequency from 0.3 to 0.7 with blocks of 512 at 48 kHz: -118.9.
+The earlier Frequency misses (-114 to -119) came from the rounding of the glide. Each 64-sample segment adds `(target - v) * float(n) / float(samples left)`, and the last one sets the target itself.
 
 The setting mh-ableton-qa reported at -119.4 (its "rand0") came from the Pinch curve, which the reference evaluates with a single-precision power function. It is fixed, and the same three values are in this test set.
 
-Not tested: a control set before the first block, and automation that moves in every block.
+A control changed before the first block moves from its default over that block, as on the reference.
+
+Not tested: automation that moves in every block.
 
 ## How it works
 

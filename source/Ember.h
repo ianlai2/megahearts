@@ -48,8 +48,9 @@ struct Ember : Engine {
             return t;
         }
     };
-    Knob driveKnob,colorKnob;
-    static float drivePosition(float v){ return float(v/100.); }
+    Knob knobs[5];
+    static float percentPosition(float v){ return float(v/100.); }
+    static float widthPosition(float v){ return float((v+100.)/200.); }
     static float colorPosition(float hz){ return float(std::sqrt(std::clamp((hz-50.)/1950.,0.,1.))); }
     Ember(){
         // Host identity matches the reference: names, order, ranges, defaults,
@@ -57,19 +58,23 @@ struct Ember : Engine {
         auto pct=[](float v,int){return pwtext::percent(v);};
         auto pctN=[](double t,int){return pwtext::percent(t*100.);};
         int k=add("Saturation","Drive",0,100,52,0,"");at(k).hostName="Drive";at(k).id="drive";
-        at(k).toNorm=drivePosition;
-        at(k).fromNorm=[this](float t){return driveKnob.note(t,100.f*t,drivePosition);};
+        auto percentRange=[this](int c){
+            at(c).toNorm=percentPosition;at(c).fromNorm=[this,c](float t){return knobs[c].note(t,100.f*t,percentPosition);};
+        };
+        percentRange(k);
         at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
-        k=add("Saturation","Fuzz",0,100,27,0,"");at(k).hostName="Fuzz";at(k).id="fuzz";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
+        k=add("Saturation","Fuzz",0,100,27,0,"");at(k).hostName="Fuzz";percentRange(k);at(k).id="fuzz";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
         k=add("Saturation","Width",-100,100,0,0,"");at(k).hostName="Width";at(k).id="width";
+        at(k).toNorm=widthPosition;
+        at(k).fromNorm=[this](float t){return knobs[2].note(t,-100.f+200.f*t,widthPosition);};
         at(k).toText=[](float v,int){return pwtext::side(v);};// Width text = (t-0.5)*200 in float, rounded half-to-even (fitted exactly
         // to the reference over a 2001-point sweep).
         at(k).normText=[](double t,int){volatile float u=float(t)-.5f;volatile float v=u*200.f;return pwtext::side(double(v));};
         k=add("Saturation","Color",50,2000,50,0,"");at(k).hostName="Color";at(k).id="color";
         at(k).toNorm=colorPosition;
-        at(k).fromNorm=[this](float t){return colorKnob.note(t,50.f+1950.f*t*t,colorPosition);};
+        at(k).fromNorm=[this](float t){return knobs[3].note(t,50.f+1950.f*t*t,colorPosition);};
         at(k).toText=[](float v,int){return pwtext::hertz(v);};at(k).normText=[](double t,int){return pwtext::hertz(50.+1950.*t*t);};at(k).fromText=pwtext::parse;
-        k=add("Saturation","Mix",0,100,100,0,"");at(k).hostName="Mix";at(k).id="mix";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
+        k=add("Saturation","Mix",0,100,100,0,"");at(k).hostName="Mix";percentRange(k);at(k).id="mix";at(k).toText=pct;at(k).normText=pctN;at(k).fromText=pwtext::parse;
         for(int i=0;i<5;i++)last[i]=target(i);   // a new instance glides from the defaults, as the reference does
     }
     // Signal path, identified from audio in/out of the reference only (Ember-QA.md):
@@ -148,6 +153,7 @@ struct Ember : Engine {
     static constexpr float kTap[4]={.307164133f,-.0759736076f,.0231707692f,-.00523007615f};
     static constexpr float kUp=2.00697446f,kDown=1.00174057f;
     static constexpr float kFloor=9.5367431640625e-7f;   // 2^-20, the sleep threshold
+    static constexpr float kEnvFloor=1.1920929e-7f;      // 2^-23, least envelope the signal is divided by (measured)
     static constexpr float kCeiling=1.f-.001f;           // the limiter acts above this level
 
     struct Lane {
@@ -161,16 +167,17 @@ struct Ember : Engine {
     };
     Lane lane[2];
     double sr=48000;
-    double last[5]{};                     // control values at the end of the previous host block
-    std::atomic<bool> loaded{false};      // a state was loaded: start at its values, without a glide
+    float last[5]{};                      // control values at the end of the previous segment
+    std::atomic<bool> loaded{false};      // a state was loaded: clear the audio, start at its values
     float envRelease=0,limitKeep=0,limit=0;   // limit: gain reduction, the output is divided by 1 + limit
     float ramp[kRamp+1]{},over[kLook]{};   // limiter attack ramp; peak overshoot, newest at lookAt
     int lookAt=0,hot=0;
     Buffer delay,dry; int pos=0,dryPos=0;
     int quiet=0,quietNeeded=0;
-    static constexpr float kToneSlew=10;  // Hz per sample
-    float toneNow=50;                     // Color frequency at the end of the last segment
+    static constexpr double kToneSlew=10; // Hz per sample
+    double toneNow=0;                     // Color frequency / 2x rate at the end of the last segment
     Coeff toneLast;                       // and its coefficients
+    float gainLast=0,lowLast=1,fuzzLast=0,mixLast=1,lagLast[2]{};   // values at the end of the last processed segment
     bool fresh=true;                      // no segment processed since the last reset
     int latency() const override { return kLatency; }
     void prepare(double rate,int) override{
@@ -184,8 +191,9 @@ struct Ember : Engine {
         if(sr==96000.)limitKeep=std::nextafter(limitKeep,1.f);
         for(int k=0;k<=kRamp;k++){const float t=float(k)*(1.f/float(kRamp));ramp[k]=t*t*(3.f-2.f*t);}
         curves();   // build the tables off the audio thread
-        // Sleep starts after the Width line has emptied plus two quiet blocks.
-        quietNeeded=(int(std::ceil(.010*sr/kBlock))+2)*kBlock;
+        // Sleep starts once whole quiet segments add up to the longest Width delay, the latency and
+        // one block, and one sample more (measured at ten segment lengths).
+        quietNeeded=int(std::ceil(.010*sr))+kLatency+kBlock+1;
         reset();
     }
     // Audio state only: the controls keep their motion through a reset, as in the reference.
@@ -198,18 +206,17 @@ struct Ember : Engine {
     }
     void stateLoaded() override { loaded=true; }
     void bypassedBlock() override { for(int k=0;k<5;k++)last[k]=target(k); }
-    // Controls glide linearly over each host block, Color in its normalised (knob) range.
-    double target(int k) const {
+    // Controls glide linearly over each host block, as knob positions. The glide is a running
+    // single-precision sum: each segment adds its share of the distance that is left.
+    float target(int k) const {
         const float v=p(k);
-        if(k==0)return driveKnob.position(v,drivePosition(v));
-        if(k==3)return colorKnob.position(v,colorPosition(v));
-        return float(v/(k==2?1.:100.));
+        return knobs[k].position(v,k==3?colorPosition(v):k==2?widthPosition(v):percentPosition(v));
     }
     // color() above, with the reference's rounding: double trigonometry on single-precision values.
     static float toneHz(float knob){ return 50.f+1950.f*(knob*knob); }
     static float toneLift(float knob){ return 1.f+std::min(1.f,10.f*knob); }
-    Coeff toneAt(float hz,float lift) const {
-        const double w=juce::MathConstants<double>::twoPi*double(hz/float(2.*sr)),trim=1.f/lift;
+    static Coeff toneAt(double ratio,float lift){
+        const double w=juce::MathConstants<double>::twoPi*ratio,trim=1.f/lift;
         const double alpha=std::sin(w)/(2.*double(.66f)),n=1./(1.+alpha/lift),c=-2.*std::cos(w)*n;
         return {(1.+alpha*lift)*n*trim,c*trim,(1.-alpha*lift)*n*trim,c,(1.-alpha/lift)*n};
     }
@@ -217,13 +224,13 @@ struct Ember : Engine {
     float follow(float& env,float a) const noexcept { env=a>env?a:a+envRelease*(env-a);return env; }
 
     // One step at the 2x rate for both channels: shape, feed the limiter, return its output.
-    void step(const float* v,float* out,float gain,float trim,float fuzz,const Coeff& co,bool follows,const Curves& tables){
+    void step(const float* v,float* out,float gain,float trim,float fuzz,const Coeff& co,const Curves& tables){
         lookAt=(lookAt+1)&(kLook-1);
         float peak=0;
         for(int c=0;c<2;c++){
             Lane& l=lane[c];
-            const float env=follows?follow(l.env,std::abs(v[c])):l.env;
-            const float u=float(l.tone(env>1.e-30f?v[c]/env:0.f,co));
+            const float env=follow(l.env,std::abs(v[c]));
+            const float u=float(l.tone(v[c]/std::max(env,kEnvFloor),co));
             const float f=saturate(u,gain,trim,tables);
             const float w=(f-fuzz*pulse(f,l.before))*env;
             l.before=f;l.look[lookAt]=w;
@@ -242,41 +249,60 @@ struct Ember : Engine {
     void process(Buffer& buf,juce::MidiBuffer&,double) override{
         const int total=buf.getNumSamples();
         if(total<1)return;
-        double now[5],slope[5];   // read each control once: the editor or host may move it meanwhile
+        float now[5];   // read each control once: the editor or host may move it meanwhile
         const bool snap=loaded.exchange(false);
-        for(int k=0;k<5;k++){now[k]=target(k);if(snap)last[k]=now[k];slope[k]=(now[k]-last[k])/total;}
-        segments(total,[&](int start,int n){block(buf,start,n,slope);});
+        if(snap)reset();   // loading a state also clears the reference's audio state (measured)
+        for(int k=0;k<5;k++){now[k]=target(k);if(snap)last[k]=now[k];}
+        // In the block where Bypass switches on only the first segment arrives here, but the
+        // controls move across the whole host block.
+        const int whole=std::max(total,hostBlock);
+        segments(whole,[&](int start,int n){
+            if(start>=total)return;
+            for(int k=0;k<5;k++)last[k]=start+n==whole?now[k]:last[k]+(now[k]-last[k])*float(n)/float(whole-start);
+            block(buf,start,n);
+        });
         for(int k=0;k<5;k++)last[k]=now[k];
     }
-    void block(Buffer& buf,int start,int n,const double* slope){
-        auto glide=[&](int k,double i){return last[k]+slope[k]*(start+i);};
-        // Coefficients are computed at the segment borders and glide linearly between them. The
-        // first segment after a reset starts at its end values (Motion.h).
-        const int first=fresh?n:0;fresh=false;
-        // The Color frequency moves at most 10 Hz per sample, so a large jump takes several segments.
-        const float knob=float(glide(3,n)),want=toneHz(knob),reach=kToneSlew*float(n);
-        toneNow=first?want:toneNow+std::clamp(want-toneNow,-reach,reach);
-        const Coeff to=toneAt(std::abs(want-toneNow)<1.e-3f?want:toneNow,toneLift(knob)),from=first?to:toneLast;
-        toneLast=to;
-        const float gainFrom=driveGain(float(glide(0,first))),gainTo=driveGain(float(glide(0,n)));
-        // The level trim is 1 / min(1, gain); it is the minimum that glides, not its inverse.
-        const float lowFrom=std::min(1.f,gainFrom),lowTo=std::min(1.f,gainTo);
-        const float mixFrom=float(glide(4,first)),mixTo=float(glide(4,n));
+    void block(Buffer& buf,int start,int n){
+        const float inPeak=TailSleep::peak(buf,start,n);
+        if(inPeak<kFloor&&quiet>=quietNeeded){
+            // Asleep: the input passes untouched and undelayed. Only the envelopes keep
+            // falling, n steps instead of 2n; the limiter and all else wait for the next loud segment.
+            for(int c=0;c<2;c++)for(int i=0;i<n;i++){
+                lane[c].env*=envRelease;
+                if(std::isnan(buf.getSample(c,start+i)))buf.setSample(c,start+i,0);
+            }
+            return;
+        }
+        // Values are computed at the segment borders and glide linearly between them, from the end
+        // of the last processed segment. The first segment after a reset starts at its end values
+        // (Motion.h). The Color frequency moves at most 10 Hz per sample, so a large jump takes
+        // several segments.
+        const float knob=last[3];
+        const double want=toneHz(knob)/float(2.*sr),reach=kToneSlew*n/(2.*sr);
+        const float gainTo=driveGain(last[0]),lowTo=std::min(1.f,gainTo);   // level trim = 1 / low
+        const float fuzzTo=last[1],mixTo=last[4];
+        // Each side's delay in seconds, up to 10 ms, glides on its own.
+        const float most=10.f*.001f,rate=float(sr),width=2.f*last[2]-1.f,lagTo[2]={std::max(0.f,width)*most,std::max(0.f,-width)*most};
+        toneNow=fresh?want:std::clamp(want,toneNow-reach,toneNow+reach);
+        const Coeff to=toneAt(toneNow,toneLift(knob));
+        if(fresh){lagLast[0]=lagTo[0];lagLast[1]=lagTo[1];toneLast=to;gainLast=gainTo;lowLast=lowTo;fuzzLast=fuzzTo;mixLast=mixTo;fresh=false;}
+        const Coeff from=toneLast;
+        const float lagFrom[2]={lagLast[0],lagLast[1]};lagLast[0]=lagTo[0];lagLast[1]=lagTo[1];
+        const float gainFrom=gainLast,lowFrom=lowLast,fuzzFrom=fuzzLast,mixFrom=mixLast;
+        toneLast=to;gainLast=gainTo;lowLast=lowTo;fuzzLast=fuzzTo;mixLast=mixTo;
         auto blend=[&](double t){
             auto mix=[t](double a,double b){return a+(b-a)*t;};
             return Coeff{mix(from.a,to.a),mix(from.b,to.b),mix(from.c,to.c),mix(from.d,to.d),mix(from.e,to.e)};
         };
         const Curves& tables=curves();
         const int size=delay.getNumSamples();
-        const float inPeak=TailSleep::peak(buf,start,n);
-        const bool asleep=inPeak<kFloor&&quiet>=quietNeeded;
         // Both run as single-precision sums, one step per 2x sample, as in the reference.
         const float gainStep=(gainTo-gainFrom)/float(2*n),lowStep=(lowTo-lowFrom)/float(2*n);
         float gain=gainFrom,low=lowFrom,outPeak=0;
         for(int i=0;i<n;i++){
-            const float at=float(i)/float(n);
-            const float fuzz=float(glide(1,i)),mix=mixFrom+(mixTo-mixFrom)*at;
-            const double width=glide(2,i);
+            const float at=float(i)/float(n),half=(float(i)+.5f)/float(n);
+            const float fuzz=fuzzFrom+(fuzzTo-fuzzFrom)*at,mix=mixFrom+(mixTo-mixFrom)*at;
             float even[2],odd[2],a[2],b[2];
             for(int c=0;c<2;c++){
                 Lane& l=lane[c];
@@ -291,11 +317,9 @@ struct Ember : Engine {
                 for(int j=0;j<4;j++)t[j]=kTap[j]*(l.in[4+j]+l.in[3-j]);
                 even[c]=l.in[4];odd[c]=((t[0]+t[1])+(t[2]+t[3]))*kUp;
             }
-            // While asleep the reference advances its envelope by n instead of 2n steps.
-            const bool follows=!asleep;
-            step(even,a,gain,1.f/low,fuzz,blend(double(i)/n),true,tables);
+            step(even,a,gain,1.f/low,fuzz,blend(double(i)/n),tables);
             gain+=gainStep;low+=lowStep;
-            step(odd,b,gain,1.f/low,float(glide(1,i+.5)),blend((i+.5)/n),follows,tables);
+            step(odd,b,gain,1.f/low,fuzzFrom+(fuzzTo-fuzzFrom)*half,blend((i+.5)/n),tables);
             gain+=gainStep;low+=lowStep;
             for(int c=0;c<2;c++){
                 Lane& l=lane[c];
@@ -310,8 +334,7 @@ struct Ember : Engine {
                 const float clean=dry.getSample(c,(dryPos+kDry-kLatency)%kDry);
                 const float mixed=clean*(1.f-mix)+out*mix;
                 delay.setSample(c,pos,mixed);
-                // The lag is a whole number of samples, 0.1 ms per %.
-                const int lag=int(std::floor(std::max(0.,c?-width:width)*.0001*sr+.5));
+                const int lag=int((lagFrom[c]+(lagTo[c]-lagFrom[c])*float(i)/float(n))*rate+.5f);   // whole samples
                 const float y=delay.getSample(c,(pos+size-lag)%size);
                 outPeak=std::max(outPeak,std::abs(y));
                 buf.setSample(c,start+i,y);

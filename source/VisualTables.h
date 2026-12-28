@@ -105,6 +105,14 @@ inline void imprint(juce::Graphics& g, const Convolver& c, juce::Colour ac, int 
         label(g, S(i*25)+"%", x-22, 173, 44, 17, muted, 12, mid);
     }
     for (int i=0; i<3; ++i) line(g, 44, 43+61.f*i, 498, 43+61.f*i, grid);
+    if (const auto shape = c.outline()) {
+        // The whole source; the part outside Start and End is dim.
+        for (int i=0; i<int(shape->size()); ++i) {
+            const float x = 44.f+float(i), h = std::max(.5f, 58.f*(*shape)[size_t(i)]);
+            g.setColour(x>=x0 && x<=x1 ? white.withAlpha(.62f) : muted.withAlpha(.28f));
+            g.fillRect(x, 104.f-h, 1.f, 2*h);
+        }
+    }
     juce::Path envelope;
     envelope.startNewSubPath(x0, 165);
     for (int i=0; i<=454; ++i) {

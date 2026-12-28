@@ -22,6 +22,10 @@ void pwSetDefaultPreset(const juce::String&);
 void pwRenameMacro(juce::AudioProcessor*, int, const juce::String&);
 int pwMapping(juce::AudioProcessor*, const juce::String&, int, int);
 float pwControl(juce::AudioProcessor*, int, float);
+juce::String pwControlName(juce::AudioProcessor*, int);
+juce::String pwControlID(juce::AudioProcessor*, int);
+float pwControlPlain(juce::AudioProcessor*, int);
+juce::String pwRackGroup(juce::AudioProcessor*, const juce::String&);
 using juce::String;
 
 static int failures = 0;
@@ -94,6 +98,24 @@ int main()
         b->setStateInformation(m.getData(), int(m.getSize()));
         check(sameValues(*a, *b), String(pwDeviceName(id)) + ": all " + String(a->getParameters().size()) + " host values survive save/restore");
         check(tree(save(*a)).isEquivalentTo(tree(save(*b))), String(pwDeviceName(id)) + ": full state (hidden controls included) identical after restore");
+
+        // The same settings as a preset file, loaded as the default preset. Orbit's Bend Range
+        // is allowed to differ: presets treat it separately (Orbit::patchBend).
+        auto file = juce::File::createTempFile(".pwp");
+        file.replaceWithText(tree(m).toXmlString());
+        pwSetDefaultPreset(file.getFullPathName());
+        auto c = fresh(id);
+        pwSetDefaultPreset("-"); file.deleteFile();
+        bool same = true;
+        for (int i = 0; i < a->getParameters().size(); ++i) {
+            auto *x = a->getParameters()[i], *y = c->getParameters()[i];
+            if (!(id == 6 && x->getName(100) == "Bend Range")) same &= std::abs(x->getValue() - y->getValue()) < 1e-6f;
+        }
+        auto was = tree(m).getChildWithName("HIDDEN"), now = tree(save(*c)).getChildWithName("HIDDEN");
+        same &= was.getNumChildren() == now.getNumChildren();
+        for (int i = 0; same && i < was.getNumChildren(); ++i)
+            same &= was.getChild(i)["id"] == now.getChild(i)["id"] && std::abs(float(was.getChild(i)["value"]) - float(now.getChild(i)["value"])) < 1e-6f;
+        check(same, String(pwDeviceName(id)) + ": the same settings load from a preset file, " + String(was.getNumChildren()) + " hidden values included");
     }
 
     {   // Contour patches from when the band range was +/-30 dB keep their gains in dB
@@ -109,6 +131,84 @@ int main()
         auto g = tree(save(*a)).getChildWithName("HIDDEN");
         const float six = float(g.getChild(first)["value"]), low = float(g.getChild(first + 1)["value"]);
         check(std::abs(six - .6875f) < 1e-4f && low == 0.f, "Contour: old +/-30 dB patch keeps +6 dB (" + String(six, 4) + ") and limits -24 dB (" + String(low, 4) + ")");
+    }
+
+    {   // A latency that changes while playing reaches the host, and Bypass follows it
+        struct Watch final : juce::AudioProcessorListener {
+            int changes = 0;
+            void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override {}
+            void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails& d) override { changes += d.latencyChanged ? 1 : 0; }
+        };
+        for (auto [id, control] : { std::pair<int, const char*>{4, "Phase"}, {8, "Oversample"} }) {
+            auto p = fresh(id);
+            p->setPlayConfigDetails(2, 2, 48000, 256); p->prepareToPlay(48000, 256);
+            Watch watch; p->addListener(&watch);
+            juce::AudioProcessorParameter* q = nullptr;
+            for (auto* x : p->getParameters()) if (x->getName(64) == control) q = x;
+            const int before = p->getLatencySamples();
+            auto play = [&](int blocks, std::vector<float>* out, std::vector<float>* in) {
+                juce::Random noise(3);
+                for (int b = 0; b < blocks; ++b) {
+                    juce::AudioBuffer<float> buf(2, 256); juce::MidiBuffer midi;
+                    for (int i = 0; i < 256; ++i) { const float v = noise.nextFloat() - .5f; buf.setSample(0, i, v); buf.setSample(1, i, v); if (in) in->push_back(v); }
+                    p->processBlock(buf, midi);
+                    if (out) for (int i = 0; i < 256; ++i) out->push_back(buf.getSample(0, i));
+                }
+            };
+            play(4, nullptr, nullptr);
+            const int quiet = watch.changes;
+            q->setValueNotifyingHost(id == 4 ? 1.f / 3.f : 0.f);   // Linear; oversampling off
+            play(4, nullptr, nullptr);
+            const int after = p->getLatencySamples();
+            p->getBypassParameter()->setValueNotifyingHost(1.f);
+            std::vector<float> out, in; play(20, &out, &in);
+            bool same = true;
+            for (size_t i = size_t(after) + 512; i < out.size(); ++i) same &= out[i] == in[i - size_t(after)];
+            check(quiet == 0 && watch.changes == 1 && after != before, String(pwDeviceName(id)) + ": latency change while playing is reported (" + String(before) + " to " + String(after) + ")");
+            check(same, String(pwDeviceName(id)) + ": Bypass uses the new latency");
+            p->removeListener(&watch);
+        }
+    }
+
+    {   // Orbit patches from before 19 Dec: no Blend, and other ranges for the hidden controls.
+        // Put 0.5 into every hidden value, take the Blend entries out, and compare the first
+        // lane's cutoff in Hz: the old range was 20 Hz to 20 kHz, so 0.5 was 632 Hz.
+        auto a = fresh(6);
+        auto v = tree(save(*a));
+        auto h = v.getChildWithName("HIDDEN");
+        int cut = -1, blends = 0;
+        for (int k = 0; k < h.getNumChildren() + 200; ++k) {
+            const String what = pwControlName(a.get(), k);
+            if (what == "Lane 1/Cutoff") cut = k;
+        }
+        for (int k = h.getNumChildren() + 200; --k >= 0;)
+            if (pwControlName(a.get(), k).endsWith("/Blend")) {
+                auto e = h.getChildWithProperty("id", pwControlID(a.get(), k));
+                if (e.isValid()) { h.removeChild(e, nullptr); ++blends; }
+            }
+        auto e = h.getChildWithProperty("id", pwControlID(a.get(), cut));
+        e.setProperty("value", .5f, nullptr);
+        auto bb = bytes(v); a->setStateInformation(bb.getData(), int(bb.getSize()));
+        const float hz = pwControlPlain(a.get(), cut);
+        check(cut >= 0 && blends > 0 && std::abs(hz - 632.5f) < 2.f, "Orbit: an old patch keeps its lane cutoff in Hz (" + String(hz, 1) + ", " + String(blends) + " Blend entries removed)");
+        auto again = save(*a); auto b = fresh(6); b->setStateInformation(again.getData(), int(again.getSize()));
+        check(std::abs(pwControlPlain(b.get(), cut) - hz) < .1f, "Orbit: saving and loading again does not convert twice");
+    }
+
+    for (int id : { 5, 9 }) {   // Slot group names are text: they travel in the state's EXTRA child
+        const String n = String(pwDeviceName(id)) + ": ";
+        auto a = fresh(id), b = fresh(id);
+        check(!tree(save(*a)).getChildWithName("EXTRA").isValid() && pwRackGroup(a.get(), {}) == "-", n + "no EXTRA without groups");
+        const String name = String::fromUTF8("W\xc3\xa4rme & <Glue>");
+        pwRackGroup(a.get(), name);
+        auto m = save(*a); b->setStateInformation(m.getData(), int(m.getSize()));
+        check(pwRackGroup(b.get(), {}) == name && tree(save(*b)).isEquivalentTo(tree(m)), n + "a group's name survives save/restore");
+        auto file = juce::File::createTempFile(".pwp"); file.replaceWithText(tree(m).toXmlString());
+        pwSetDefaultPreset(file.getFullPathName()); auto c = fresh(id); pwSetDefaultPreset("-"); file.deleteFile();
+        check(pwRackGroup(c.get(), {}) == name, n + "a group's name survives a preset file");
+        auto v = tree(m); v.removeChild(v.getChildWithName("EXTRA"), nullptr); auto bb = bytes(v);
+        b->setStateInformation(bb.getData(), int(bb.getSize()));
+        check(pwRackGroup(b.get(), {}).isEmpty(), n + "a state without names clears the old name");
     }
 
     const int relay = 9;

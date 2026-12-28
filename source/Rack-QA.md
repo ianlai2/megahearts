@@ -1,6 +1,6 @@
 # Divide and Relay: QA against Multipass and Snap Heap
 
-Measured on 18 December 2026, built in `work/b-synth-rack`. After the full three-rate run, one text-only fix went into `HostText.h` (ENV Depth rounding). The parameter checks, the moving-control tests and the 48 kHz null tests were then repeated on the final build with the same pass counts; the routing tests and the 44.1 and 96 kHz fixed-setting tests were not. Everything here is black-box: host parameter lists, audio in and out, and saved state. The host is pedalboard, not Live.
+Measured on 18 and 19 December 2026. The pass counts in the summary are from the build of 19 December that added slot groups and the exact sleep rule; the detailed tables further down are from the afternoon build of 18 December. Everything here is black-box: host parameter lists, audio in and out, and saved state. The host is pedalboard, or our own small host where noted, not Live.
 
 The pass mark is a peak difference of −120 dBFS or lower between our output and the reference's, at 44.1, 48 and 96 kHz.
 
@@ -9,7 +9,8 @@ The pass mark is a peak difference of −120 dBFS or lower between our output an
 | Check | Divide / Multipass | Relay / Snap Heap |
 | --- | --- | --- |
 | Parameter count, order, names, defaults, units | 180 of 180 match | 175 of 175 match |
-| Display text, 2001 points per parameter | 0 mismatches | 0 mismatches |
+| Display text, 301 points per parameter (2001 on the afternoon build) | 0 mismatches | 0 mismatches |
+| Bypass on and off with controls that change before, during or with it | 15 of 15 pass | 12 of 12 pass |
 | Step count, two-state and automatable flags | 0 mismatches | 0 mismatches |
 | Typed values (45 probes shared by both) | 45 of 45 match | same code |
 | Reported latency | 0 = 0 | 0 = 0 |
@@ -19,16 +20,23 @@ The pass mark is a peak difference of −120 dBFS or lower between our output an
 | 64 routing layouts plus 10 mute/solo cases, gains about −5 dB | not applicable | 74 of 74 pass |
 | The same 74 cases, gains near 0 dB | not applicable | **48 of 74 pass**, worst −112.5 dBFS |
 | Save and restore all parameters | output identical | output identical |
+| Old patches (three slots and matrix) in the new engine, against the old engine | 6 of 6, worst −132.5 dBFS | 6 of 6, worst −124.5 dBFS |
 
 ## Known gaps
 
 1. **Relay, parallel groups near or above full scale.** 26 of 74 routing cases miss the mark, at −112.5 to −118.5 dBFS. In the cases sampled, the output peaks at 2.7 to 4.0 (+9 to +12 dBFS), where one step of a 32-bit float is already about −132 dBFS and rounding adds up over seven lanes. The remaining cause is the last-bit rounding of the reference's own sine and exponential functions. We match its formula; 247 of 600 measured lane gains are bit-identical and the worst relative error is 3.6e-7. The Windows runtime functions do not reproduce it either. With the same layouts at lower gains, all 74 pass.
 2. **Effects in a muted lane are not compared.** We could not build a reference state that contains a Snapin, so we do not know whether Multipass and Snap Heap keep a muted lane's effects running. Ours do, so no stale echo plays when you unmute.
 3. **Slot effects are our own algorithms** and are not comparable with Snapins.
-4. **Parameters without a function in ours:** the MIDI wheels, pitch tracking, unused MIDI entries and the sidechain input. LFO and envelope output was not compared, because the reference has nothing to modulate without an assignment.
-5. **Tail length.** Divide goes silent one sub-block later than Multipass in three of six impulse tests (44.1 kHz at both block sizes, 48 kHz at 100 samples). What remains there is below −123 dBFS.
+4. **Modulation is only partly compared.** Amount, curve and range were measured on Snap Heap with a macro that drives one Snapin control. Not measured: lane controls as targets, LFO and envelope output over time, trigger modes, lane Mix across a bypass, and whether the reference clamps a modulated control to its range as ours does. The MIDI wheels, pitch tracking, unused MIDI entries and the sidechain input have no function in ours.
+5. **The very first request for crossed splits** on an instance, with several splits set in the same host block, left −114.7 dBFS in one case (two splits stopped 0.014 apart, drum loop). The same request repeated gives −138.5 dBFS.
 6. **VST3 parameter IDs** (the hidden numbers a host stores) differ from the reference, so automation written for one plugin does not carry over to the other.
-7. **Bypass fade.** Snap Heap switches to bypass 64 samples after the change. Bypass belongs to the shared suite code and was not compared here.
+7. **Undo and project load restore controls, not audio.** They do not restore which running effect belongs to which slot, so a slot brought back by Undo can briefly play another slot's filter or delay contents.
+
+## Open steps
+
+1. **Route measurements are blocked.** Routes written into a Snap Heap state worked on a hidden desktop on 19 December. On 28 December the same scripts gave no effect at all, also the one that had worked; the cause is unknown and outside our code. Until routes act again, LFO and envelope output over time, the four trigger modes and lane Mix across a bypass stay unmeasured.
+2. **Macro motion fix, not verified.** In the reference a moving macro changes its targets across the host block; ours jumps. A fix is in `work/rack-model/Rack.h.macro-motion-unverified`. It is not published, because it could not be compared with the reference. Compare it first, then publish.
+3. **Relay routing runs** (148 cases) were not repeated on the 19 December `Rack.h`; the last run is from the 18 December 23:52 file.
 
 ## Rules measured on the references
 
@@ -36,13 +44,25 @@ The pass mark is a peak difference of −120 dBFS or lower between our output an
 
 **Splits.** The frequency is `exp(v × (ln 12000 − ln 60) + ln 60)` in single precision. Using the exact value instead left −117 to −119.6 dBFS at high splits. With this form, noise tests at five split positions and all three rates give −135 to −138.5 dBFS. This also closes the earlier −115 dBFS finding on drums and pink noise at 96 kHz.
 
-**Split clamp.** Active neighbouring splits stay at least 0.014 apart in normalised units. The split being moved stops; its neighbour stays. The stored value moves too, so the host reads back the stopped position and a saved project restores to it. 30 crossing sequences (three band sets, ten orders) match in stored value, shown text and audio (`work/srqa_cross.py`, `work/srqa_stored.py`, worst −120.8 dBFS).
+**Split clamp.** Active neighbouring splits stay at least 0.014 apart in normalised units. The split being moved stops; its neighbour stays. The stored value moves too, so the host reads back the stopped position and a saved project restores to it. The reference keeps splits in Hz and converts both ways in single precision, so a stopped value carries that rounding; ours does the same, and 240 of 240 stopped values match to the bit (`work/srqa_gapbits.py`). Asking again for a stopped position stops at the neighbours of that moment. 30 crossing sequences and 80 random requests of one to four splits match in stored value and audio (`work/srqa_cross.py`, `work/srqa_stored.py`, `work/srqa_batch2.py`).
 
 **Aux outputs.** Aux k carries band k after its gain, pan, mute and solo, before Post and the main controls. Aux Only removes the wet part from the main output and keeps the dry part of Main Mix. Pre solo replaces the wet part in every Output Mode. 30 of 30 cases pass at three rates (`work/srqa_aux2.py`, which needs the small host in `work/srqa-host`). Audio on the sidechain input changes nothing in Multipass at default, and nothing in ours.
 
 **Moving controls.** The normalised value moves in a straight line across one whole host block, whatever its length. The block is cut into `ceil(N / 64)` nearly equal segments. Coefficients are calculated at the segment ends and interpolated in between. This also applies to the splits. Mute and solo fade over one segment. Output Mode and Pre solo switch at once. After a project load, the controls start at the loaded values. The first segment after a reset starts at its end value.
 
-**Tail sleep.** After two segments in a row with input and output below 2^-20, the output is exactly zero until the input is non-zero again.
+**Tail sleep.** Every second segment of silent input, counted from the first silent one, looks at the output. After a reset into silence, the first look comes one segment later. If its peak is below 2^-20 there, the output is exactly zero until the input is non-zero again. 48 of 48 decays and 21 cases with other block sizes end on the same segment (`work/srqa_sleepfit.py`, `work/srqa_sleepfit2.py`). While the rack sleeps, band Post and the phase filter of the dry leg wait at their last value and catch up in one segment after waking; all other controls go on.
+
+**Reset and project load.** After a reset, Main Mix and Post go on from the last processed value, and everything else starts at its new value. A project loaded while audio plays clears the audio and starts at the loaded values. A new instance that loads a saved state starts at −150 dBFS or lower against the reference (`work/srqa_wake.py`, `work/srqa_load.py`, `work/srqa_fresh3.py`; the last one uses our own host, because pedalboard plays noise into a plugin while loading it).
+
+Our own delay-type slots may be silent between two echoes, so a rack that contains one stays awake for 1.25 s more.
+
+**Bypass.** Switching Bypass on still processes the first segment; after that the dry input plays. Controls keep moving while bypassed, and a change in the same block as Bypass on still moves across the whole block. Switching it off starts from silence: gain, pan, mute, solo and the splits begin at their new value, but Main Mix and band Post begin at the last processed value and ramp over one segment (`work/srqa_bypass.py`, `work/srqa_bypass3.py`).
+
+**Modulation routes.** The target moves by `amount × s` on its normalised value. The curve `c` (−1 to 1) turns the source into `|s|^(2^(−3c))` with its sign kept; this fits all 36 measured points. Range Unipolar is `v`, Bipolar `2v − 1`, Inverted `1 − v`.
+
+**Routes onto the rack's own controls** (measured on 19 December on a hidden desktop, Snap Heap). A route target names the rack itself with `"module": "local"`, for example the path `lanes / 0 / gain`. Lane gain and pan move by `amount × s` on the normalised value, as for Snapin controls. Several routes to one control add up first; the result is then clamped to 0 and 1. A macro that moves changes its targets across the host block, not at once: ours jumps, which is a known miss (a fix is ready in `work/rack-model/Rack.h.macro-motion-unverified`, not published because it could not be compared). The paths `lfo_modulation_sources / 0 / modulation_source` and `envelope_modulation_sources / 0 / modulation_source` load without an error, but their routes did nothing in our offline host, so LFO and envelope output over time and the trigger modes stay unmeasured. On 28 December the same scripts no longer gave any route effect, also the one that had worked; the cause is outside our code and unknown.
+
+**Whole-number text.** The normalised value times the number of steps is calculated in single precision and rounded half up. LFO Rate Numerator matches at all 315 values tested around the rounding points (`work/srqa_num.py`).
 
 **Disabled lanes.** A disabled Pre or Post lane passes its input through and ignores its gain, pan and mute. Pre solo still works when Pre is disabled. Ours used to keep applying the last gain; that is fixed.
 
@@ -330,6 +350,6 @@ Noise input with no settling time. "Fresh" sets the value on a new instance befo
 
 ## How to repeat
 
-1. From the project folder, run `sh work/build-synth-rack.sh`.
-2. Copy `Divide_artefacts` and `Relay_artefacts` from `work/b-synth-rack` to `work/srqa-plugins`.
-3. From `work`, run `sh srqa_all.sh`. It takes about nine minutes. Results are in `work/srqa_*_full.log`.
+1. From the project folder, run `sh work/srqa_stage.sh`. It builds privately and copies Divide and Relay to `work/srqa-plugins`.
+2. From `work`, run `sh srqa_par.sh work/srqa-plugins srqa-log`. Checks run two at a time; set `JOBS` for more. The near-full-scale routing test takes longest.
+3. For the engine's own tests (slots, routes, trigger modes, old controls, edits while audio runs), see `work/rack-model/test/racktest.cpp` and `run.sh`. Old patches are compared by `work/srqa_legacy.py`, which needs a copy of the old build in `work/srqa-plugins-base`.

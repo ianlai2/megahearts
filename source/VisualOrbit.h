@@ -3,7 +3,7 @@
 namespace pwvis
 {
 // Orbit (id 6). Paint reads only parameter atomics (Engine::p), the control
-// metadata and Engine::viewRate. It never touches voices, sample data or audio.
+// metadata, Engine::viewRate and the immutable imported-wave overview.
 // Editor pages are the control groups in order of first appearance (as in
 // Editor.h). Map the page's group name to this visual's layout, so a change in
 // control order cannot show the wrong panel.
@@ -20,6 +20,7 @@ inline int orbitLayout(const Engine& e, int page)
         if (!first) continue;
         if(seen++==page){
             if(group=="MIDI CC")return 24;
+            if(group=="Env curves")return 25;
             if(group.startsWith("Generator ")){
                 const int i=group.getTrailingIntValue()-1;
                 if(i>=3&&i<Orbit::generators)return 30+i;
@@ -40,6 +41,66 @@ inline int orbitFrom(const Orbit& o,int i){
     int source=juce::roundToInt(o.p(o.xmod+4*i));
     if(source==0&&i<3)source=juce::roundToInt(o.p(o.extraSource[i]));
     return source-1;
+}
+// Time coordinates in milliseconds shared by the plot and its mouse handles.
+// A positive falloff follows x' = -(3 k x + 1 - k) over the nominal time.
+// Use the discrete recurrence from Envelope::tick for that case.
+struct OrbitEnvelopeView {
+    orbitdsp::Envelope::Settings s;
+    float rate, start, peak, held, sustain, off, end, scale;
+    static float duration(float ms,float curve,float sr) {
+        if(curve<=0)return ms;
+        const double k=.99*curve, n=ms*sr*.001;
+        if(n<=3*k)return 1000.f/sr;
+        return float(1000./sr*std::log((1-k)/(1+2*k))/std::log1p(-3*k/n));
+    }
+    static float fall(float ms,float curve,float sr,float time){
+        if(curve==0)return Orbit::clip(1-time/ms);
+        if(curve<0)return std::pow(Orbit::clip(1-time/ms),std::exp(curve));
+        const double k=.99*curve, q=(1-k)/(3*k);
+        const double factor=std::max(0.,1-3*k/(ms*sr*.001));
+        return Orbit::clip(float((1+q)*std::pow(factor,double(time)*sr*.001)-q));
+    }
+    OrbitEnvelopeView(const Orbit& o,int i,float sr):s(o.envSettings(i,[&](int k){return o.p(k);})),rate(sr){
+        start=s.delay*1000;peak=start+s.attack*1000;held=peak+s.hold*1000;
+        sustain=held+(s.sustain>=1?0:duration(s.decay*1000,.99f*s.decayFalloff,sr));
+        off=sustain+250;end=off+duration(s.release*1000,s.releaseFalloff,sr);
+        scale=338/end;
+    }
+    float value(float t)const{
+        if(t<start)return 0;
+        if(t<peak)return std::pow((t-start)/(peak-start),std::exp(-s.attackCurve));
+        if(t<held)return 1;
+        if(t<sustain)return s.sustain+(1-s.sustain)*fall(1000*s.decay,.99f*s.decayFalloff,rate,t-held);
+        if(t<off)return s.sustain;
+        return s.sustain*fall(1000*s.release,s.releaseFalloff,rate,t-off);
+    }
+    juce::Point<float> point(int x,int i)const{
+        return {x+scale*(i==0?peak:i==1?sustain:off),i==0?41.f:161-120*s.sustain};
+    }
+};
+// Magnitude of the same pre-warped Butterworth sections used by OrbitDsp.h.
+// The peak and notch designs transform a low-pass prototype into a band.
+inline double orbitMagnitude(int type,int n,double q,double gain,double r){
+    using F=orbitdsp::Filter;
+    const auto mode=Orbit::filterType(type);
+    const double r2=r*r;
+    if(mode==F::notch||mode==F::peak){
+        const double width=n==1?1/q:2/std::log(2.)*std::asinh(1/(2*orbitdsp::root2*q));
+        const double x=std::pow(std::abs(1-r2)/(width*r),2*n);
+        return mode==F::notch?std::sqrt(x/(x+1)):std::sqrt((x+gain)/(x+1/gain));
+    }
+    const double a=std::pow(gain,.25/n),aa=a*a;
+    double power=1;
+    for(int j=0;j<n;++j){
+        double damp=2*std::sin(orbitdsp::pi*(2*j+1)/(4*n));
+        if(!j)damp/=orbitdsp::root2*q;
+        const double b=r2*damp*damp,den=(1-r2)*(1-r2)+b;
+        if(mode==F::lowShelf)power*=((aa-r2)*(aa-r2)+b*aa)/((1/aa-r2)*(1/aa-r2)+b/aa);
+        else if(mode==F::highShelf)power*=((aa-aa*aa*r2)*(aa-aa*aa*r2)+b*aa*aa*aa)/((aa-r2)*(aa-r2)+b*aa);
+        else power*=(mode==F::highPass?r2*r2:mode==F::bandPass?r2:1)/den;
+    }
+    return std::sqrt(power);
 }
 inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, int editorPage)
 {
@@ -99,26 +160,28 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         g.strokePath(path,juce::PathStrokeType(stroke,juce::PathStrokeType::beveled));
     };
     auto envelope = [&](int x,int idx,S name) {
-        const float a=p(idx), s=p(idx+2), r=p(idx+3);
-        // At full sustain the DSP enters sustain straight after the attack.
-        const float d=s>=1?0.f:p(idx+1);
+        const OrbitEnvelopeView view(o,idx==o.env?0:1,sr);
         title(x,338,name,"Sustain  "+txt(idx+2));
         graph(x,338);
-        // Include a 250 ms sustain interval for the note-off preview.
-        const float scale=338/(a+d+r+250);
-        float xs[]={float(x),x+a*scale,x+(a+d)*scale,x+338-r*scale,float(x+338)};
-        float ys[]={161,41,161-120*s,161-120*s,161};
         juce::Path path;
-        path.startNewSubPath(xs[0],ys[0]);
-        for(int j=1;j<5;++j) path.lineTo(xs[j],ys[j]);
+        path.startNewSubPath(float(x),161.f);
+        auto point=[&](float ms){path.lineTo(x+ms*view.scale,161-120*view.value(ms));};
+        // Trace each stage separately so a short attack still reaches its peak.
+        float from=0;
+        for(float to:{view.start,view.peak,view.held,view.sustain,view.off,view.end}){
+            const int count=1+int((to-from)*view.scale*2);
+            for(int j=1;j<=count;++j)point(j==count?to:from+(to-from)*j/count);
+            from=to;
+        }
         g.setColour(accent);
         g.strokePath(path,juce::PathStrokeType(1.9f,juce::PathStrokeType::curved));
         path.closeSubPath();
         g.setGradientFill(juce::ColourGradient(accent.withAlpha(.32f),0,41,accent.withAlpha(.025f),0,161,false));
         g.fillPath(path);
-        for(int j=1;j<4;++j) {
-            line(g,xs[j],ys[j],xs[j],162,accent.withAlpha(.35f));
-            dot(g,xs[j],ys[j],3,white);
+        for(int j=0;j<3;++j){
+            const auto pos=view.point(x,j);
+            line(g,pos.x,pos.y,pos.x,162,accent.withAlpha(.35f));
+            dot(g,pos.x,pos.y,3,white);
         }
         foot(x,338,"A   "+txt(idx),"R   "+txt(idx+3));
         label(g,"D   "+txt(idx+1),x+104,172,130,20,muted,12.f,centre);
@@ -131,6 +194,43 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         if(table) { start=0; stop=1; }
         title(x,w,name,table?opt(b+10)+" samples / frame":grains?"Grain  "+txt(b+4):opt(b+3));
         graph(x,w);
+        if(!table&&!grains){
+            const auto view=o.sampleOverview();
+            const float loop=Orbit::clip(p(o.loopStart));
+            const float cycle=view?float(view->rate/(view->frames*double(orbitgen::noteHz(p(b))))):0.f;
+            const float end=std::min(1.f,loop+std::max(cycle,p(o.loopStart+1)));
+            const float left=x+w*loop,rightEdge=x+w*end,cursor=x+w*start;
+            const bool enabled=ip(b+3)!=0;
+            if(enabled){
+                g.setColour(accent.withAlpha(.13f));g.fillRect(left,39.f,std::max(1.f,rightEdge-left),124.f);
+                const float fade=(rightEdge-left)*p(o.loopStart+2);
+                if(fade>0){
+                    g.setColour(accent.withAlpha(.13f));g.fillRect(rightEdge-fade,39.f,fade,124.f);
+                    line(g,rightEdge-fade,161,rightEdge,40,accent.withAlpha(.65f));
+                }
+            }
+            if(view){
+                g.setColour(white.withAlpha(.75f));
+                for(int j=0;j<w;++j){
+                    float lo=0,hi=0;
+                    const int first=j*Orbit::Overview::bins/w,last=(j+1)*Orbit::Overview::bins/w;
+                    for(int n=first;n<last;++n){lo=std::min(lo,view->low[n]);hi=std::max(hi,view->high[n]);}
+                    g.drawVerticalLine(x+j,101-48*std::min(1.f,hi),102-48*std::max(-1.f,lo));
+                }
+            }else label(g,"Open a WAV to see the sample",x,88,w,24,muted,14,centre);
+            if(enabled){
+                for(float edge:{left,rightEdge}){
+                    line(g,edge,40,edge,159,accent,1.5f);
+                    dot(g,edge,157,4,accent);
+                }
+            }
+            line(g,cursor,40,cursor,162,white,1.5f);
+            dot(g,cursor,44,4,white);
+            const S info=view?(view->truncated?"First 3M frames":S(view->frames/view->rate,2)+" s"):"No file";
+            foot(x,w,"Start   "+S(100*start,1)+"%",info);
+            if(enabled)label(g,"Loop  "+S(100*loop,1)+" - "+S(100*end,1)+"%",x+94,172,w-193,20,accent,12,centre);
+            return;
+        }
         float lo=x+w*start,hi=x+w*stop;
         g.setColour(accent.withAlpha(.16f));
         g.fillRect(lo,39.f,std::max(1.f,hi-lo),124.f);
@@ -167,16 +267,19 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             title(18,442,head,type?"Shape   "+txt(b+2):S());
             graph(18,442);
             if(type>=1 && type<=5) {
-                const int n=ip(b+8);
-                const float detune=p(b+9);
-                auto wave=[&](float ratio, juce::Colour ink,float weight) {
+                const auto spec=o.stackSpec(selected,p);
+                const int n=spec.count;
+                Orbit::Layout layout{};
+                spec.calculate(layout);
+                for(int j=n-1;j>=0;--j){
+                    const auto& layer=layout[size_t(j)];
+                    const float level=std::max(layer.left,layer.right);
+                    if(level<=0)continue;
                     trace(18,442,[&](float t) {
-                        return .94f*Orbit::shapeWave(type,Orbit::frac(2*t*ratio+(type==3?.5f:type==2?.25f:0.f)),.002f,shape);
-                    },ink,weight);
-                };
-                for(int j=0;j<n && n>1;++j)
-                    wave(std::exp2((2.f*j/(n-1)-1)*detune/1200),accent.withAlpha(.34f),1);
-                wave(1,accent,2);
+                        const float u=float(2*t*layer.ratio+layer.phase);
+                        return .94f*Orbit::shapeWave(type,Orbit::frac(u+(type==3?.5f:type==2?.25f:0.f)),.002f,shape);
+                    },j==0?accent:accent.withAlpha(.25f+.4f*level),j==0?2.f:1.f);
+                }
                 foot(18,442,"MIDI 60   "+hzText(f),S(n)+"x unison   /   "+txt(b+9));
             } else if(type==7 || type==8) {
                 // Fixed example noise, independent of the instrument's random generator.
@@ -242,7 +345,7 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             line(g,556,float(y),556+93*p(k+2),float(y),accent,4);
             label(g,pct(p(k+2)),654,y-11,68,22,accent,13,right);
         }
-    } else if(page==4) {
+    } else if(page==4 || page==25) {
         envelope(18,o.env,"AMPLITUDE");
         envelope(384,o.env+4,"MODULATION");
     } else if(page==5) {
@@ -271,7 +374,7 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         foot(384,338,S(n)+"x density","Interval   "+timeText(p(o.sample+4)/n));
     } else if(page>=7 && page<=9) {
         const int b=o.lane[page-7],filter=ip(b),drive=ip(b+4);
-        const float cutoff=p(b+1), q=Orbit::clip(p(b+2),.5f,15), boost=juce::Decibels::decibelsToGain(Orbit::clip(p(b+5),0,48)), bias=p(b+6);
+        const float cutoff=p(b+1), q=Orbit::clip(p(b+2),.1f,12), boost=juce::Decibels::decibelsToGain(Orbit::clip(p(b+5),0,48)), bias=p(b+6);
         title(18,338,(ip(b+7)?S("1"):S("2"))+"   /   "+(filter?opt(b).toUpperCase():S("+ FILTER")),filter?txt(b+1):S());
         // Frequency grid: decades, 20 Hz to 20 kHz. Level grid: 0, +/-12, +/-24, +/-36 dB.
         auto fx=[](float hz) { return 18+338*std::log10(hz/20)/3; };
@@ -286,7 +389,9 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         }
         // Small-signal response of the lane SVF at MIDI 60 (no key tracking),
         // at the host sample rate, with the DSP's cutoff and Q limits.
-        const float fc=std::tan(Orbit::tau*.5f*Orbit::clip(cutoff/sr,.0001f,.46f));
+        const int tone=o.tone[page-7], order=Orbit::slopeFor(filter,ip(tone));
+        const double gain=juce::Decibels::decibelsToGain(double(p(tone+1)));
+        const double fc=std::tan(orbitdsp::pi*std::min(double(cutoff)/sr,filter==5?.46:.499));
         const float k=1/q;
         if(filter==5) {
             // All pass: flat magnitude; show its phase, 0 to -360 degrees.
@@ -303,11 +408,9 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             g.reduceClipRegion(18,39,339,125);
             trace(18,338,[&](float t){
                 if(!filter) return 0.f;
-                float hz=20*std::pow(1000.f,t);
-                float r=std::tan(Orbit::tau*.5f*Orbit::clip(hz/sr,0.f,.4999f))/fc;
-                float a=1-r*r, c=k*r;
-                float num=(filter==2 || filter==7)?r*r:filter==3?r:filter==4?std::abs(a):1.f;
-                return (filter>=6?2.f:1.f)*20*std::log10(std::max(1e-6f,num/std::sqrt(a*a+c*c)))/36;
+                const double hz=20*std::pow(1000.,t);
+                const double r=std::tan(orbitdsp::pi*std::min(hz/sr,.4999))/fc;
+                return float(20*std::log10(std::max(1e-6,orbitMagnitude(filter,order,q,gain,r)))/36);
             },filter?accent:muted,1.8f,1.2f);
         }
         if(filter) {
@@ -416,26 +519,30 @@ struct OrbitMouse {
     int moving=-1, depth=-1, depthStart=0;
     bool copy=false;
     int laneDrag=-1;
+    int sampleDrag=-1, sampleWidth=0;
+    float loopEnd=0;
     static S group(int i){return "Generator "+S(i+1);}
     template<class P> void filter(P& p){
         const auto& o=static_cast<const Orbit&>(p.e);
-        // Keep the original navigation compact, with unused expansion slots
-        // below the normal pages. Order changes never renumber a preset ID.
-        const auto list=o.displayOrder();
+        // The sidebar indexes generator IDs. Dragging on the plot changes the
+        // signal order without moving the page a user selected in the sidebar.
         auto key=[&](int index){
-            auto groupName=p.pages[index];
-            if(!groupName.startsWith("Generator "))return 100;
-            const int n=groupName.getTrailingIntValue()-1;
-            const int rank=list.index(n);
-            if(rank>=0)return rank;
-            return n<3?40+n:101+n;
+            const auto& name=p.pages.getReference(index);
+            return name.startsWith("Generator ")?name.getTrailingIntValue():Orbit::generators+1;
         };
         std::stable_sort(p.order.begin(),p.order.end(),[&](int a,int b){return key(a)<key(b);});
         p.nav.repaint();
         int i=orbitGenerator(orbitLayout(o,p.dev.page));
-        if(i<0)return;
+        if(i<0){
+            if(orbitLayout(o,p.dev.page)==3){
+                p.current.clear();
+                for(int j=0;j<3;++j)for(int k=0;k<3;++k)p.current.push_back(o.xmod+4*j+k);
+            }
+            return;
+        }
         p.current.clear();
         for(int j=0;j<12;++j)p.current.push_back(o.osc[i]+j);
+        for(int j=0;j<3;++j)p.current.push_back(o.unison[i]+j);
     }
     template<class P> static void select(P& p,int i){
         auto n=p.pages.indexOf(group(i));
@@ -461,6 +568,7 @@ struct OrbitMouse {
             p.set(k,o.controls[size_t(k)].initial);
         };
         for(int j=0;j<12;++j)reset(o.osc[i]+j);
+        for(int j=0;j<3;++j)reset(o.unison[i]+j);
         for(int j=0;j<4;++j)reset(o.xmod+i*4+j);
         if(i<3)reset(o.extraSource[i]);
         for(int j=0;j<Orbit::generators;++j){
@@ -488,6 +596,7 @@ struct OrbitMouse {
         p.remember();
         int b=o.osc[i],m=o.xmod+i*4;
         for(int j=1;j<12;++j)p.set(b+j,src<0?o.controls[size_t(b+j)].initial:o.p(o.osc[src]+j));
+        for(int j=0;j<3;++j)p.set(o.unison[i]+j,src<0?o.controls[size_t(o.unison[i]+j)].initial:o.p(o.unison[src]+j));
         for(int j=1;j<4;++j)p.set(m+j,src<0?o.controls[size_t(m+j)].initial:o.p(o.xmod+4*src+j));
         int link=src>=0?orbitFrom(o,src):-1;
         route(p,o,i,link==src&&src>=0?i:link);
@@ -560,6 +669,11 @@ struct OrbitMouse {
                 int length=part==0?4:3;
                 if(id>=30&&o.p(o.lane[id%10]+part)!=0)return;
                 p.remember();
+                if(part==0)for(int j=0;j<2;++j){
+                    int t=o.tone[lane]+j;
+                    if(id>=30)p.set(o.tone[id%10]+j,o.p(t));
+                    if(id==20||id>=40)p.set(t,o.controls[size_t(t)].initial);
+                }
                 if(id>=30)for(int j=length-1;j>=0;--j)p.set(o.lane[id%10]+part+j,o.p(k+j));
                 if(id==20||id>=40)for(int j=0;j<length;++j)p.set(k+j,o.controls[size_t(k+j)].initial);
             }
@@ -571,6 +685,44 @@ struct OrbitMouse {
         const auto& o=static_cast<const Orbit&>(p.e);
         const int page=orbitLayout(o,p.dev.page),i=orbitGenerator(page);
         int x=ev.x-p.plot.getX(),y=ev.y-p.plot.getY();
+        if((page==6||(i>=0&&int(o.p(o.osc[i]))==9))&&!ev.mods.isPopupMenu()){
+            const int width=page==6?338:442;
+            if(x>=11&&x<=25+width&&y>=34&&y<=168){
+                const float a=o.p(o.loopStart);
+                const auto view=o.sampleOverview();
+                const float cycle=view?float(view->rate/(view->frames*double(orbitgen::noteHz(o.p(o.sample))))):0.f;
+                loopEnd=std::min(1.f,a+std::max(cycle,o.p(o.loopStart+1)));
+                const float px=float(x-18);
+                const bool looping=o.p(o.sample+3)>0;
+                const float dl=std::abs(px-width*a),dr=std::abs(px-width*loopEnd);
+                const bool edge=looping&&y>=60&&(y>=139||std::min(dl,dr)<=7);
+                sampleDrag=edge?o.loopStart+int(dr<dl):o.sample+1;
+                sampleWidth=width;p.remember();
+                o.controls[size_t(sampleDrag)].parameter->beginChangeGesture();
+                if(sampleDrag==o.loopStart)o.controls[size_t(o.loopStart+1)].parameter->beginChangeGesture();
+                p.drag=sampleDrag;
+                return drag(p,ev);
+            }
+        }
+        if((page==4||page==5||page==25)&&!ev.mods.isPopupMenu()){
+            float best=11.f;
+            const float rate=std::max(1.f,float(o.viewRate.load()));
+            for(int set=0;set<(page==5?1:2);++set){
+                const OrbitEnvelopeView view(o,set,rate);
+                for(int j=0;j<3;++j){
+                    const auto hit=view.point(set||page==5?384:18,j);
+                    const float d=hit.getDistanceFrom({float(x),float(y)});
+                    if(d>=best)continue;
+                    best=d;p.envDrag=j;p.envSet=set;
+                    p.envStart=p.envValues(set);
+                    const float stretch=j==2?(view.end-view.off)/p.envStart[3]:
+                        (j==1&&view.s.sustain<1?(view.sustain-view.held)/p.envStart[1]:1.f);
+                    p.envScale=view.scale*std::max(.001f,stretch);
+                }
+            }
+            if(p.envDrag>=0){p.remember();p.downAt=ev.getPosition();}
+            return true;
+        }
         if(page==15&&x>=82&&x<166&&y>=44){
             const int row=(y-44)/49;
             if(row>=3||(y-44)%49>=26)return false;
@@ -629,6 +781,19 @@ struct OrbitMouse {
         return false;
     }
     template<class P> bool drag(P& p,const juce::MouseEvent& ev){
+        if(sampleDrag>=0){
+            const auto& o=static_cast<const Orbit&>(p.e);
+            const float x=Orbit::clip(float(ev.x-p.plot.getX()-18)/sampleWidth);
+            if(sampleDrag==o.loopStart){
+                const float a=std::min(x,std::max(0.f,loopEnd-.00001f));
+                p.set(o.loopStart,a);
+                auto* length=o.controls[size_t(o.loopStart+1)].parameter;
+                length->setValueNotifyingHost(length->convertTo0to1(loopEnd-a));
+            }else if(sampleDrag==o.loopStart+1)p.set(sampleDrag,std::max(.00001f,x-o.p(o.loopStart)));
+            else p.set(sampleDrag,x);
+            p.hint="Drag the top handle for start or the lower handles for loop bounds";
+            p.repaint();return true;
+        }
         if(depth>=0){
             p.set(depth,juce::jlimit(-1.f,1.f,(ev.x-depthStart)/110.f));p.repaint();return true;
         }
@@ -637,6 +802,11 @@ struct OrbitMouse {
         p.hint=copy?"Drop on a generator to copy":"Drop on a generator to move";p.repaint();return true;
     }
     template<class P> bool up(P& p,const juce::MouseEvent& ev){
+        if(sampleDrag>=0){
+            const auto& o=static_cast<const Orbit&>(p.e);
+            if(sampleDrag==o.loopStart)o.controls[size_t(o.loopStart+1)].parameter->endChangeGesture();
+            sampleDrag=-1;p.finish();p.hint={};p.repaint();return true;
+        }
         if(depth>=0){depth=-1;p.finish();return true;}
         if(laneDrag>=0){
             auto& o=static_cast<const Orbit&>(p.e);
