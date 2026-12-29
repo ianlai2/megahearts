@@ -13,6 +13,7 @@
 //    input back exactly, delayed by the reported latency, also after settings that change it.
 // 8. Buses: names, mono layouts, aux channels and latency-matched bypass.
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
 
@@ -26,6 +27,8 @@ juce::String pwControlName(juce::AudioProcessor*, int);
 juce::String pwControlID(juce::AudioProcessor*, int);
 float pwControlPlain(juce::AudioProcessor*, int);
 juce::String pwRackGroup(juce::AudioProcessor*, const juce::String&);
+int pwOrbitFrames(juce::AudioProcessor*);
+void pwSetFile(juce::AudioProcessor*, const juce::String&);
 using juce::String;
 
 static int failures = 0;
@@ -209,6 +212,26 @@ int main()
         auto v = tree(m); v.removeChild(v.getChildWithName("EXTRA"), nullptr); auto bb = bytes(v);
         b->setStateInformation(bb.getData(), int(bb.getSize()));
         check(pwRackGroup(b.get(), {}).isEmpty(), n + "a state without names clears the old name");
+    }
+
+    for (const char* type : { ".flac", ".wav" }) {   // Orbit imports FLAC as well as WAV, and a state brings the file back
+        auto f = juce::File::createTempFile(type);
+        {
+            juce::AudioBuffer<float> b(2, 4800);
+            for (int j = 0; j < 4800; ++j) b.setSample(0, j, .5f * std::sin(j * .0654f)), b.setSample(1, j, .25f * std::sin(j * .0327f));
+            std::unique_ptr<juce::AudioFormat> fmt;
+            if (String(type) == ".flac") fmt = std::make_unique<juce::FlacAudioFormat>(); else fmt = std::make_unique<juce::WavAudioFormat>();
+            std::unique_ptr<juce::OutputStream> os(f.createOutputStream().release());
+            std::unique_ptr<juce::AudioFormatWriter> w(fmt->createWriterFor(os.get(), 48000, 2, 24, {}, 0));
+            if (w) { os.release(); w->writeFromAudioSampleBuffer(b, 0, 4800); }
+        }
+        auto a = fresh(6);
+        pwSetFile(a.get(), f.getFullPathName());
+        const int loaded = pwOrbitFrames(a.get());
+        auto m = save(*a); auto b = fresh(6); b->setStateInformation(m.getData(), int(m.getSize()));
+        check(loaded == 4800 && pwOrbitFrames(b.get()) == 4800 && tree(save(*b))["sourceWav"].toString() == f.getFullPathName(),
+              String("Orbit: a ") + type + " file loads and comes back with the state (" + String(loaded) + " frames)");
+        f.deleteFile();
     }
 
     const int relay = 9;

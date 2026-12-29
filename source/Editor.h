@@ -165,16 +165,16 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         to.push_back(dev.snapshot());dev.apply(from.back());from.pop_back();rackTick();hint={};
     }
     bool isInterestedInFileDrag(const StringArray& paths)override{
-        return paths.size()==1&&(((dev.supportsFile()||isEQ())&&paths[0].endsWithIgnoreCase(".wav"))||(TableBrowser::offered(dev.id)&&paths[0].endsWithIgnoreCase(".flac"))||paths[0].endsWithIgnoreCase(".pwp"));
+        return paths.size()==1&&(((dev.supportsFile()||isEQ())&&paths[0].endsWithIgnoreCase(".wav"))||(dev.supportsFile()&&paths[0].endsWithIgnoreCase(".flac"))||paths[0].endsWithIgnoreCase(".pwp"));
     }
     void filesDropped(const StringArray& paths,int,int)override{if(isInterestedInFileDrag(paths))read(File(paths[0]));}
     void read(File f){
         if(!f.existsAsFile())return;
         if(f.hasFileExtension("wav")&&isEQ()){referenceFrom(f);repaint();return;}
-        if((f.hasFileExtension("wav")||(f.hasFileExtension("flac")&&TableBrowser::offered(dev.id)))&&dev.supportsFile()){
+        if(f.hasFileExtension("wav;flac")&&dev.supportsFile()){
             AudioFormatManager manager;manager.registerBasicFormats();
             std::unique_ptr<AudioFormatReader> r(manager.createReaderFor(f));
-            if(!r||r->lengthInSamples<1||r->sampleRate<8000||r->sampleRate>384000){hint="Unsupported WAV";return;}
+            if(!r||r->lengthInSamples<1||r->sampleRate<8000||r->sampleRate>384000){hint="Unsupported audio file";return;}
             remember();dev.setFile(f.getFullPathName());hint="Loaded "+f.getFileName();return;
         }
         if(f.getSize()>4000000){hint="Patch too large";return;}
@@ -185,7 +185,7 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
         hint=ok?"Loaded "+f.getFileName():"Incompatible patch for "+dev.getName();repaint();
     }
     void file(int kind){
-        chooser=std::make_unique<FileChooser>(kind==0?"Import WAV":kind==1?"Load patch":"Save patch",File{},kind==0?"*.wav":"*.pwp");
+        chooser=std::make_unique<FileChooser>(kind==0?(isEQ()?"Reference from WAV":"Import audio"):kind==1?"Load patch":"Save patch",File{},kind==0?(isEQ()?"*.wav":"*.wav;*.flac"):"*.pwp");
         int flags=FileBrowserComponent::canSelectFiles|(kind==2?FileBrowserComponent::saveMode|FileBrowserComponent::warnAboutOverwriting:FileBrowserComponent::openMode);
         chooser->launchAsync(flags,[self=Component::SafePointer<Panel>(this),kind](const FileChooser& ch){
             if(!self)return;
@@ -245,14 +245,26 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
     // Contour and Vertex: where the reference spectrum comes from.
     void hold(const std::array<float,N/2>& from,S done,S silent){
         if(*std::max_element(from.begin(),from.end())<-80){hint=silent;return;}
-        reference=from;refOn=true;refSource=0;hint=done;
+        reference=from;refOn=true;refSource=0;hint=done;profile=-1;
     }
     void referenceMenu(Point<int> screen){
         PopupMenu m;
         m.addItem(1,"Capture input");m.addItem(2,"Capture sidechain",dev.sideActive);
         m.addItem(3,"Live sidechain",true,refOn&&refSource==1);m.addItem(4,"From WAV file...");
+        PopupMenu factory;
+        for(int k=0;k<profileCount;k++)factory.addItem(10+k,profileNames[k],true,refOn&&refSource==0&&profile==k);
+        m.addSubMenu("Factory profile",factory);
+        PopupMenu user;const auto files=userProfiles();
+        for(int i=0;i<files.size();i++)user.addItem(100+i,files[i].getFileNameWithoutExtension(),true,refOn&&refSource==0&&profile==100+i);
+        if(files.isEmpty())user.addItem(99,"No profiles saved yet",false);
+        user.addSeparator();user.addItem(6,"Save current reference",refOn&&refSource==0);user.addItem(7,"Show profiles folder");
+        m.addSubMenu("User profile",user);
         m.addSeparator();m.addItem(5,"Off",true,!refOn);
-        popup(m,screen,[this](int id){
+        popup(m,screen,[this,files](int id){
+            if(id>=10&&id<10+profileCount){const float slope=profileSlopes[id-10];holdProfile([slope](double f){return float(slope*std::log2(f/1000.));},profileNames[id-10]);profile=id-10;}
+            if(id>=100&&id-100<files.size())loadProfile(files[id-100],id);
+            if(id==6)saveProfile();
+            if(id==7){profileFolder().createDirectory();profileFolder().startAsProcess();}
             if(id==1)hold(levels,"Reference spectrum held","Feed audio through the EQ to capture a reference");
             if(id==2)hold(sideLevels,"Sidechain spectrum held","No audio on the sidechain input");
             if(id==3){refOn=true;refSource=1;hint="Reference follows the sidechain input";}
@@ -260,6 +272,77 @@ struct Panel final : Component, Timer, ListBoxModel, FileDragAndDropTarget {
             if(id==5){refOn=false;refSource=0;hint={};}
             repaint();
         });
+    }
+    // Reference profiles (K6/V14). Factory profiles are plain slopes in dB per octave, per
+    // analyzer bin: white noise is flat, pink noise falls 3 dB per octave, brown noise 6.
+    // User profiles are text files of frequency and level pairs, shared by Contour and Vertex.
+    // Match uses only the shape, so a profile is placed at the input's level when audio
+    // plays, or with 1 kHz at -45 dB when it does not.
+    static constexpr int profileCount=4;
+    static constexpr float profileSlopes[profileCount]{0.f,-3.f,-4.5f,-6.f};
+    static constexpr const char* profileNames[profileCount]{"White noise (flat)","Pink noise (-3 dB/oct)","Tilt (-4.5 dB/oct)","Brown noise (-6 dB/oct)"};
+    int profile=-1;   // the profile last held: 0..3 factory, 100+ user, -1 other
+    File profileFolder()const{
+        return pwProfileFolder.isNotEmpty()?File(pwProfileFolder)
+            :File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("Prism Works").getChildFile("Reference profiles");
+    }
+    Array<File> userProfiles()const{
+        auto files=profileFolder().findChildFiles(File::findFiles,false,"*.pwref");
+        files.sort();files.removeRange(50,files.size());
+        return files;
+    }
+    void holdProfile(std::function<float(double)> curve,S name){
+        const double binHz=dev.rate.load()/N;
+        std::array<float,N/2> held{};
+        for(int j=0;j<N/2;j++)held[size_t(j)]=curve(std::max(20.,j*binHz));
+        double offset=-45.-curve(1000.);
+        if(*std::max_element(levels.begin(),levels.end())>=-80){   // match the input's power, 100 Hz to 10 kHz
+            double want=0,have=0;
+            for(int j=std::max(1,int(100/binHz));j<=std::min(N/2-1,int(10000/binHz));j++){want+=std::pow(10.,levels[size_t(j)]*.1);have+=std::pow(10.,held[size_t(j)]*.1);}
+            if(want>0&&have>0)offset=10*std::log10(want/have);
+        }
+        for(auto& v:held)v=jlimit(-110.f,20.f,float(v+offset));
+        hold(held,"Reference: "+name,"Profile is empty");
+    }
+    void loadProfile(File f,int id){
+        std::vector<std::pair<double,float>> points;
+        for(auto line:StringArray::fromLines(f.loadFileAsString().substring(0,200000))){
+            line=line.trim();if(line.isEmpty()||line.startsWith("#"))continue;
+            auto parts=StringArray::fromTokens(line," \t,;",{});parts.removeEmptyStrings();
+            if(parts.size()<2)continue;
+            const double hz=parts[0].getDoubleValue();const float db=parts[1].getFloatValue();
+            if(hz>0&&hz<=100000&&std::isfinite(db)&&(points.empty()||hz>points.back().first))points.push_back({hz,db});
+        }
+        if(points.size()<2){hint="Not a reference profile: "+f.getFileName();return;}
+        holdProfile([points](double hz){   // straight lines between the points on a log frequency scale
+            if(hz<=points.front().first)return points.front().second;
+            if(hz>=points.back().first)return points.back().second;
+            size_t i=1;while(points[i].first<hz)++i;
+            const double t=std::log(hz/points[i-1].first)/std::log(points[i].first/points[i-1].first);
+            return float(points[i-1].second+t*(points[i].second-points[i-1].second));
+        },f.getFileNameWithoutExtension());
+        profile=id;
+    }
+    // Writes the held reference as 240 points, 20 Hz to 20 kHz, each the power average of a
+    // 1/24-octave band. The file is named "Profile n"; rename it in the profiles folder.
+    void saveProfile(){
+        if(!refOn||refSource!=0){hint="Hold a reference first";return;}
+        auto folder=profileFolder();
+        if(folder.createDirectory().failed()){hint="Unable to create the profiles folder";return;}
+        int n=1;while(folder.getChildFile("Profile "+S(n)+".pwref").exists())++n;
+        const auto f=folder.getChildFile("Profile "+S(n)+".pwref");
+        const double binHz=dev.rate.load()/N;
+        S text="# Prism Works reference profile: frequency in Hz, level in dB\n";
+        for(int i=0;i<240;i++){
+            const double hz=20*std::pow(1000.,i/239.);
+            const int lo=std::max(1,int(std::ceil(hz*std::exp2(-1/48.)/binHz))),hi=std::min(N/2-1,int(std::floor(hz*std::exp2(1/48.)/binHz)));
+            double p=0;int count=0;
+            if(lo<=hi)for(int j=lo;j<=hi;j++){p+=std::pow(10.,reference[size_t(j)]*.1);++count;}
+            else{const double x=hz/binHz;const int j=std::min(N/2-2,int(x));p=std::pow(10.,(reference[size_t(j)]+(x-j)*(reference[size_t(j+1)]-reference[size_t(j)]))*.1);count=1;}
+            text<<String(hz,1)<<" "<<String(10*std::log10(p/count+1e-30),2)<<"\n";
+        }
+        hint=f.replaceWithText(text)?"Saved "+f.getFileNameWithoutExtension()+" in the profiles folder":"Unable to save the profile";
+        if(f.existsAsFile())profile=100+userProfiles().indexOf(f);
     }
     // Average power spectrum of the first 60 seconds, in the analyzer's own scale.
     void referenceFrom(File f){

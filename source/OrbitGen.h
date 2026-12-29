@@ -330,7 +330,8 @@ struct WavetableVoice {
     }
 
     // frame: 0..frames-1, may be fractional. cycleStep = wavetableStep(note frequency, sampleRate).
-    float render(const WavetableBank& bank,float frame,float cycleStep,double sampleRate,float bandLimit=22050.f) {
+    // phaseModCycles: audio-rate phase modulation in cycles, added at the read position (not part of the reference).
+    float render(const WavetableBank& bank,float frame,float cycleStep,double sampleRate,float bandLimit=22050.f,float phaseModCycles=0.f) {
         if(bank.frames<1) return 0;
         if(count==0) {
             step=cycleStep;
@@ -345,7 +346,9 @@ struct WavetableVoice {
             const double position=std::clamp(8*(exponent-1+(2-m/3)*m-5./3),0.,double(WavetableBank::levels-1));
             level=std::min(int(position),WavetableBank::levels-2); blend=float(position-level);
         }
-        const float raw=float(base+double(offset)+double(count)*double(step)), at=raw-std::floor(raw);
+        const float raw=float(base+double(offset)+double(count)*double(step));
+        float at=raw-std::floor(raw);
+        if(phaseModCycles!=0.f) { const float moved=at+phaseModCycles; at=moved-std::floor(moved); }
         const float position=from+(to-from)*float(count+1)*(1.f/block);
         const int first=std::min(int(position),bank.frames-1);
         const float mix=position-float(first);

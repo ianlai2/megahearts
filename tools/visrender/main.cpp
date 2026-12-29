@@ -54,6 +54,7 @@ const char* pwDeviceName(int);
 void pwSetPage(juce::AudioProcessor*, int);
 void pwSetFile(juce::AudioProcessor*, const juce::String&);
 void pwSetDefaultPreset(const juce::String&);
+void pwSetProfileFolder(const juce::String&);
 void pwSetMenuHook(std::function<int(const juce::PopupMenu&)>);
 #include <deque>
 static std::deque<int> menuAnswers;   // queued by act=menu:N, used by the next menus
@@ -351,6 +352,9 @@ int main(int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI gui;
     pwSetDefaultPreset("-");   // never render the user's own default preset
+    // Reference profiles go to PW_PROFILE_DIR, or a temporary folder: never the user's own.
+    pwSetProfileFolder(std::getenv("PW_PROFILE_DIR") ? juce::String(std::getenv("PW_PROFILE_DIR"))
+                                                    : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("pw-visrender-profiles").getFullPathName());
     pwSetMenuHook([](const juce::PopupMenu& m) {
         String items;
         for (juce::PopupMenu::MenuItemIterator it(m); it.next();) {

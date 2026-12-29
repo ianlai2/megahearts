@@ -2,6 +2,92 @@
 
 Status 2026-12-19 00:25. **A first check inside Ableton Live 12.4.17 is done, for nine of the ten pairs.** It used the 13:27 build. Rounds 5 to 8 below come from an offline VST3 host (pedalboard 0.9.26); round 8 is the current one and uses the 00:00 build. Relay and Ember pass every offline check I run on them; no pair is confirmed in Live on a current build.
 
+## Recorded references (Dec 28 01:29 build, no live reference)
+
+Today's build (Dec 28 01:29) nulled against reference output recorded on Dec 18 and 19, while the references still processed audio. No Kilohearts plugin is loaded. Each replay copies its writer's input, settings, block size and call order. This is not a live comparison and not a Live test. Bar: -120 dBFS peak. Builds: Imprint f54fba7c2d26, Prism a6ff101088c4, Fold ddc5e731f371, Orbit adb47c75daa5, Contour 8da9eda1c68f. Scripts are in work/replay/; the recordings stay in work/.
+
+"Then" means our Dec 19 output stored in the same recording, nulled against the same reference output, where the recording holds one. Where then and now are equal, our plugin has not changed and the replay is exact.
+
+| Pair | Recording (input, channels) | Usable cases | Pass | Worst now | Then | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Imprint | delay jumps xi1, xi2 (noise, mono into stereo, 44.1/96 kHz, blocks 64/512) | 15 | 15 | -136.5 | - | |
+| Imprint | tone jump xi3 (DC) | 3 | 3 | -144.5 | - | |
+| Imprint | tone settings tn (noise) | 6 | 6 | -168.6 | - | stored tone values equal ours exactly |
+| Imprint | impulse, four tones, three rates (cv_tone) | 12 | 12 | -124.8 | - | |
+| Imprint | start of playback s2, control set before the first block (noise, stereo, blocks 100/512) | 8 | 8 | below -120 | same | |
+| Prism | start of playback s2 | 21 | 0 | -1.3 | same | Prism's known static error, -48 to -70 |
+| Prism | fades xp2: steady before, steady after, jump (noise, 48 kHz) | 15 | 1 | -44.0 | - | same error; only Mix 0 (dry) passes |
+| Fold | start of playback s2 | 30 | 26 | -111.7 | same | Bias 0.7 misses (-111.7 to -114.9) |
+| Fold | vqa-ember frec, frecc, frecd (sweep, drums, pink, impulse; 44.1/48/96 kHz) | 11 | 8 | -77.1 | equal on all but one | drums at Drive 1 (-77.1), Drive 0.8 (-110.9, was -90.3), mirror on impulse (-96.0) |
+| Fold | vqa-ember fstat, fstat2: static steps near the table ends | 42 | 6 | -40.4 | - | mirror -86 to -110; repeat mode -40 to -45 |
+| Fold | vqa-ember fstep, flr, flr2 (steps, noise, drums) | 20 | 16 | -77.1 | - | |
+| Orbit | envs: one generator into the default envelope output, 48 kHz | 4 | 2 | -47.6 | - | 50 % pulse and 25 % pulse pass (Shape now stores 0.25 exactly); triangle -104.5 (known); saw chord -47.6, harness not proven |
+| Contour | flat Gain jump on the fourth block (ramp.npy, blocks 100/512/1000) | 15 | 7 | -108.4 | - | the known Gain-jump miss towards maximum |
+
+**Not usable or not replayed**
+
+| Recording | Why |
+| --- | --- |
+| Imprint s2 "state" cases (6) | the recorded reference equals its input exactly: its saved state did not load then |
+| Prism s2, bs100, state, Cutoff 0.7 | same reason |
+| Orbit envs dc_default, dc_vel10, dc_adsr | pulse width 1 and harmonic 0 have no Orbit setting |
+| Orbit envs sine_adsr | envelope times are stored normalised; the mapping would be inferred, not known |
+| orbitqa kern, tri, waves, tri_r | Phase Plant "curve output" (no envelope): no Orbit setting known |
+| orbitqa filters, envelopes, glide, unison, clean, full, step | recorded through modules that Orbit's VST3 cannot be set to exactly, or compared with a standalone program |
+| orbitgen (all) | sampler and wavetable generators; no Orbit-side settings in the writers. Two files from Dec 28 are excluded by date |
+| Contour carve3, carve17, carve_mix | no writer script found |
+| Carve and Filter Table spectra, fits, curves and tables (carve_data, carve_dense, cg_*, ft*, zd*, q_*, th*, knots*, kernels, nodes) | derived data, not reference audio |
+| tdsp Fold files fs*, xf*, fb0, r2 (done by the coordinator, 17/19), gate_*, dc_*, gd, st1, fc2, shaper_dc | not replayed yet |
+
+**Remaining tdsp files (Dec 28, 18:30).** The writers' code was run with our plugin loaded in place of the reference, and nothing was written to disk (script work/replay/exec_replay.py). Each file was replayed on today's build and on the Dec 19 00:24 build (Fold b0fbb46e9ca8).
+
+| Recordings | Cases | Pass, today | Pass, Dec 19 build | Notes |
+| --- | --- | --- | --- | --- |
+| Fold fs0, fs13, fs20, fs24, fs27, fs36, fs37, fs45 (stored input and settings) | 79 | 60 | 56 | |
+| Fold xf1, xf2 (control jumps on DC input) | 24 | 24 | 24 | |
+| Fold fb0 (Mix 0), dc_* (DC filter), st1 (static curves), gd (Bias 0.7 on impulses) | 13 | 12 | 13 | |
+| Prism fc2 (impulse taps) | 5 | 0 | 0 | -46 to -81, Prism's known error |
+
+**Fold regression in today's build.** Ten Bias cases that reached about -113 on Dec 19 now miss by far:
+- fs13 bias: -30.3
+- fs27 q0-q2 and q7-q9: -40 to -44
+- fs36 c4: -62.7
+- fs45 b: -26.5
+- gd: -29.4
+
+Other cases improved, for example fs13 drive (-110.5 to -144.5) and fs27 q5 (-122.7 to -135.0). The repeat-mode misses in the vqa-ember fstat files (-40 to -45) are probably the same fault.
+
+Not usable: gate_* and shaper_dc. Their writers select the Kink table through the reference's own state format, which has no exact counterpart in our state.
+
+**Orbit saw chord: not a replay fault.**
+- Our chord equals the sum of our three single notes (-144.5 dBFS). Best gain 1.000003.
+- The residual grows steadily with time, from -73 dBFS at 0.1 s to -47 dBFS at 2 s.
+- Notes 48 and 64 have the recorded frequency exactly. Note 55 is 2.25e-5 Hz flat in ours, 0.11 ppm (-0.0002 cents).
+- No recording of one saw note with the default envelope exists. The only single-note file (pp_saw_a4) uses Phase Plant's curve output, so I could not do the one-note step.
+
+
+**Rerun on the Dec 28 18:55 build (Fold silence fix, Orbit pitch fix), all recorded replays.** Peak residual in dBFS.
+
+| Case | Dec 19 00:24 | Dec 28 01:29 | Dec 28 18:55 |
+| --- | --- | --- | --- |
+| Fold fs13 bias | -114.8 | -30.3 | -135.0 PASS |
+| Fold fs27 q0 | -112.5 | -40.4 | -118.5 |
+| Fold fs27 q1 | -112.7 | -41.6 | -117.6 |
+| Fold fs27 q2 | -112.9 | -44.1 | -119.9 |
+| Fold fs27 q7 | -112.2 | -40.4 | -119.4 |
+| Fold fs27 q8 | -112.5 | -41.6 | -120.4 PASS |
+| Fold fs27 q9 | -113.4 | -44.1 | -119.9 |
+| Fold fs36 c4 | -115.0 | -62.7 | -128.9 PASS |
+| Fold fs45 b | -115.0 | -26.5 | -132.5 PASS |
+| Fold gd (Bias 0.7, impulses) | -114.4 | -29.4 | -114.2 |
+| Orbit saw chord 48/55/64 | - | -47.6 | -126.4 PASS |
+
+All ten Bias regressions are gone: four pass, and the other six are within 0.5 to 6 dB of the bar, as on Dec 19 or better. Orbit's note 55 now has the recorded frequency (difference 4e-10 Hz).
+
+Totals, 01:29 to 18:55: Fold start of playback 26/30 to 29/30, vqa-ember Fold files 30/73 to 38/73 (repeat mode now passes: worst -127.1), other tdsp files 97/121 to 106/121, Orbit 2/4 to 3/4 (triangle -104.5 still misses), coordinator's Fold r2 18/19. Imprint 44/44, Prism and Contour unchanged.
+
+Worse than 01:29, four cases: Fold fs13 smooth -122.9 to -119.6 (now a miss), fs0 smooth -137.5 to -132.5, s2 Frame 0.5 at blocks of 100 -138.5 to -135.0, s2 Smooth 0.8 at blocks of 512 -135.0 to -133.6. Only the first crosses the bar.
+
 ## Check in Ableton Live (13:27 build)
 
 All ten plugins appear in Live's browser under Prism Works and nine were loaded next to their reference (Orbit was not). Audio was exported from Live as 32-bit float, without normalising or dither. The dry track came back sample-identical to the input file.

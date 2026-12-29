@@ -760,7 +760,9 @@ struct ShaperTable final : tablefx::Tables {
         const bool fading=fade.on,moving=offset.moving()||turn.moving()||width.moving();
         now.loop(mode,turn.b);
         if(fading) next.loop(mode,turn.b);
-        double f0=now.still(cell(offset.b),width.b),g0=fading?next.still(cell(offset.b),width.b):0;
+        // The level at rest: the same path as a sound that stands still at the Bias position.
+        auto rest=[](const Curve& c,double off,double w) { const double j=cell(double(float(off))); return c.moved(j,j,w); };
+        double f0=rest(now,offset.b,width.b),g0=fading?rest(next,offset.b,width.b):0;
         if(fresh) { for(auto& c:channel) c.previous=cell(offset.a); fresh=false; }
         const float* left=audio.getReadPointer(0,at);
         const float* right=audio.getReadPointer(1,at);
@@ -795,8 +797,8 @@ struct ShaperTable final : tablefx::Tables {
                         now.loop(mode,turn.at(pos));
                         if(fading) next.loop(mode,turn.at(pos));
                     }
-                    f0=now.still(cell(off),w);
-                    if(fading) g0=next.still(cell(off),w);
+                    f0=rest(now,off,w);
+                    if(fading) g0=rest(next,off,w);
                 }
                 const double base=f0+turned*(g0-f0);
                 const double steady=gateFilter.tick(open,low20);

@@ -44,7 +44,7 @@ struct Orbit final : Engine
     int bypassId, laneGain[3], laneMix[3], pitchWheel, modWheel, masterPitch, polyphony, monoMode,
         glideOn, glideMode, glideTime, masterGain, mute[3], solo[3], bendRange, velocitySens;
     bool noRamp[controlsMax]{};
-    int loopStart=0, polyLanes=0, unison[generators]{}, shapeEnv[2]{}, tone[3]{};
+    int loopStart=0, tablePhase=0, tableLimit=0, polyLanes=0, unison[generators]{}, shapeEnv[2]{}, tone[3]{};
     struct Routing {
         int perVoice=3, output[3]{3,3,3};
         bool input[4]{true,true,true,true}, run[3]{true,true,true};
@@ -247,6 +247,8 @@ struct Orbit final : Engine
         loopStart=add("Sample","Loop start",0,1,0,0);
         add("Sample","Loop length",0,1,1,0);
         add("Sample","Crossfade",0,1,0,0);
+        tablePhase=add("Sample","WT phase",-.5f,.5f,0,0);
+        tableLimit=add("Sample","WT limit",2000,48000,22050,0,"Hz");
         for(int k=hostEnd;k<int(controls.size());++k){
             auto& c=at(k);
             // Preserve every continuous value in presets. Readout precision is
@@ -320,11 +322,14 @@ struct Orbit final : Engine
         int frames=0;
         double rate=0;
         bool truncated=false;
+        // Left channel at quarter resolution, used only for table previews.
+        std::vector<float> tablePoints;
     };
     std::shared_ptr<const Overview> overview;
     std::shared_ptr<const Overview> sampleOverview()const{return std::atomic_load(&overview);}
     struct SampleData {
         orbitgen::SampleBank bank;
+        orbitgen::WavetableBank wavetable;
         juce::AudioBuffer<float> wave;
         int count = 0;
         double rate = 0;
@@ -356,13 +361,25 @@ struct Orbit final : Engine
                 next->wave.clear();
                 if (!reader->read(&next->wave,0,next->count,0,true,true)) return;
                 if (reader->numChannels==1) next->wave.copyFrom(1,0,next->wave,0,0,next->count);
+                juce::FileInputStream input(file);
+                juce::MemoryBlock metadata;
+                if(input.openedOk())input.readIntoMemoryBlock(metadata,65536);
+                const float fileLevel=orbitgen::fileGain(
+                    static_cast<const unsigned char*>(metadata.getData()),metadata.getSize());
                 for (int c=0;c<2;++c) {
                     auto data=next->wave.getWritePointer(c);
                     for(int j=0;j<next->count;++j)
-                        data[j]=std::isfinite(data[j])?clip(data[j],-4,4):0;
+                        data[j]=std::isfinite(data[j])?clip(data[j]*fileLevel,-4,4):0;
                 }
                 next->bank.build(next->wave.getArrayOfReadPointers(),2,next->count,next->rate);
+                const auto* source=next->wave.getReadPointer(0);
+                // The band-limited bank has a fixed 256 x 2048 layout. Keep
+                // the selected frame width for arbitrary user imports.
+                if(next->count==256*orbitgen::WavetableBank::frameSize)
+                    next->wavetable.build(source,256);
                 view=std::make_shared<Overview>();
+                view->tablePoints.reserve(size_t(next->count+3)/4);
+                for(int n=0;n<next->count;n+=4)view->tablePoints.push_back(source[n]);
                 view->frames=next->count;view->rate=next->rate;
                 view->truncated=reader->lengthInSamples>maxSampleFrames;
                 for(int k=0;k<Overview::bins;++k){
@@ -408,6 +425,7 @@ struct Orbit final : Engine
         double travel[stacks]{}, origin[stacks]{}; // cycles since note start, start phase
         float previous=0, noise=0, oldNoise=0, timer=0;
         orbitgen::SamplerVoice readers[stacks];
+        orbitgen::WavetableVoice wave[stacks];
         Grain grains[8];
     };
     using Design=orbitdsp::Filter;
@@ -476,6 +494,10 @@ struct Orbit final : Engine
             const double phase=layouts[i][size_t(j)].phase;
             gen.travel[j]=gen.origin[j]=phase;
             gen.readers[j].start(phase);
+            const double start=phase+val[tablePhase];
+            const float signedPhase=float(start>.5?start-1.:start);
+            gen.wave[j].start(signedPhase);
+            if(int(val[osc[i]])==6)gen.travel[j]=gen.origin[j]=signedPhase;
         }
     }
     static float glideHz(Voice& v){
@@ -689,10 +711,21 @@ struct Orbit final : Engine
                 }
             }
         }
+        else if(type==6 && audio->wavetable.frames && int(val[sample+10])==3){
+            const auto& table=audio->wavetable;
+            const float frame=shape*(table.frames-1);
+            for(int j=0;j<n;++j){
+                const auto& layer=layouts[i][size_t(j)];
+                const float step=orbitgen::wavetableStep(float(f*layer.ratio),sr);
+                const float value=gen.wave[j].render(table,frame,step,sr,val[tableLimit],mode==0?2.f*cross:0.f);
+                sum.l+=value*layer.left;
+                sum.r+=value*layer.right;
+            }
+        }
         else for (int j=0;j<n;++j) {
             const auto& layer=layouts[i][size_t(j)];
             float freq=float(f*layer.ratio);
-            float dt=clip(orbitgen::phaseStep(freq,sr),-.48f,.48f);
+            float dt=clip(orbitgen::wavetableStep(freq,sr),-.48f,.48f);
             const double place=gen.travel[j]+(mode==0?2*cross:0);
             const float phase=float(place-std::floor(place));
             const double before=std::floor(gen.travel[j]);

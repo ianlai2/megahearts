@@ -257,7 +257,7 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
         ScopedLock guard(fileLock);
         wave=path;
         File f;
-        if(File::isAbsolutePath(path)&&(path.endsWithIgnoreCase(".wav")||(id!=6&&path.endsWithIgnoreCase(".flac"))))f=File(path);
+        if(File::isAbsolutePath(path)&&(path.endsWithIgnoreCase(".wav")||path.endsWithIgnoreCase(".flac")))f=File(path);
         eng->loadFile(f.existsAsFile()?f:File());
     }
     const S getName() const override{return S("PW ")+names[id];}
@@ -513,6 +513,8 @@ struct Processor final : AudioProcessor, AudioProcessorParameter::Listener {
 };
 // Test hook: "" = the user's default preset, "-" = none, or the path of another file.
 S pwDefaultPreset;
+// Test hook: folder of the user reference profiles (Contour, Vertex); "" = the user's own.
+S pwProfileFolder;
 #define PW_MAPPING_API 1
 // Test hook (work/visrender): when set, editor menus return this item id at once.
 std::function<int(const PopupMenu&)> pwMenuHook;
@@ -525,6 +527,12 @@ void pwSetPage(juce::AudioProcessor* p,int page){if(auto* d=dynamic_cast<pw::Pro
 void pwSetMenuHook(std::function<int(const juce::PopupMenu&)> hook){pw::pwMenuHook=std::move(hook);}
 void pwSetFile(juce::AudioProcessor* p,const juce::String& path){if(auto* d=dynamic_cast<pw::Processor*>(p))d->setFile(path);}
 void pwSetDefaultPreset(const juce::String& path){pw::pwDefaultPreset=path;}
+void pwSetProfileFolder(const juce::String& path){pw::pwProfileFolder=path;}
+// Orbit: frames of the loaded sample or wavetable, 0 = none.
+int pwOrbitFrames(juce::AudioProcessor* p){
+    auto* d=dynamic_cast<pw::Processor*>(p);auto* o=d?dynamic_cast<const Orbit*>(d->eng.get()):nullptr;
+    auto v=o?o->sampleOverview():nullptr;return v?v->frames:0;
+}
 // op: "slot" reads, "assign" sets (value = slot), "cc" reads, "learn" arms, "find" gives
 // the index of the first control that is (value 1) or isn't (value 0) hidden.
 int pwMapping(juce::AudioProcessor* p,const juce::String& op,int k,int value){

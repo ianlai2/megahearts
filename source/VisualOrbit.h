@@ -191,10 +191,44 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         float start=p(b+1), stop=std::min(1.f,start+p(b+2));
         const bool table=k>=0 && ip(k)==6;
         const bool grains=k>=0 && ip(k)==10;
-        if(table) { start=0; stop=1; }
-        title(x,w,name,table?opt(b+10)+" samples / frame":grains?"Grain  "+txt(b+4):opt(b+3));
+        if(table){
+            const auto view=o.sampleOverview();
+            const int width=256<<ip(b+10);
+            title(x,w,name,opt(b+10)+" samples / frame");
+            graph(x,w);
+            if(!view||view->tablePoints.empty()){
+                label(g,"Open a wavetable to preview frames",x,87,w,25,muted,14,centre);
+                foot(x,w,"Drag to select a frame","No file");
+                return;
+            }
+            const int span=std::min(view->frames,width);
+            const int count=view->frames/span;
+            const float position=Orbit::clip(p(k+2));
+            const int row=juce::roundToInt(position*(count-1));
+            auto drawFrame=[&](int index,juce::Colour ink,float weight){
+                if(index<0||index>=count)return;
+                const int first=index*span/4,num=std::max(1,span/4);
+                trace(x,w,[&](float t){
+                    const float coord=t*num;
+                    const int n=int(coord),a=n%num;
+                    const float v=view->tablePoints[size_t(first+a)];
+                    const float u=view->tablePoints[size_t(first+(a+1)%num)];
+                    return .89f*(v+(u-v)*(coord-n));
+                },ink,weight);
+            };
+            const int stride=std::max(1,count/16);
+            drawFrame(row-stride,white.withAlpha(.19f),1.f);
+            drawFrame(row+stride,white.withAlpha(.19f),1.f);
+            drawFrame(row,accent,1.9f);
+            line(g,float(x),161.f,float(x+w),161.f,grid,3.f);
+            line(g,float(x),161.f,x+w*position,161.f,accent,2.f);
+            dot(g,x+w*position,161,4,white);
+            foot(x,w,"Frame  "+S(row+1)+" / "+S(count),"Drag to scan");
+            return;
+        }
+        title(x,w,name,grains?"Grain  "+txt(b+4):opt(b+3));
         graph(x,w);
-        if(!table&&!grains){
+        if(!grains){
             const auto view=o.sampleOverview();
             const float loop=Orbit::clip(p(o.loopStart));
             const float cycle=view?float(view->rate/(view->frames*double(orbitgen::noteHz(p(b))))):0.f;
@@ -236,22 +270,15 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         g.fillRect(lo,39.f,std::max(1.f,hi-lo),124.f);
         line(g,lo,39,lo,163,accent,2);
         line(g,hi,39,hi,163,accent,2);
-        if(table || grains) {
-            float mid=x+w*Orbit::clip(start+(table?1.f:p(b+2))*p(k+2));
-            if(grains) {
-                float reach=w*p(b+6);
-                line(g,std::max(float(x),mid-reach),101,std::min(float(x+w),mid+reach),101,accent,5);
-            }
-            line(g,mid,39,mid,163,white,2);
-            dot(g,mid,101,4,white);
-        }
-        // Backing plate so the readout stays legible over the region edges.
-        const int ty=table || grains?45:55;
+        const float mid=x+w*Orbit::clip(start+p(b+2)*p(k+2));
+        const float reach=w*p(b+6);
+        line(g,std::max(float(x),mid-reach),101,std::min(float(x+w),mid+reach),101,accent,5);
+        line(g,mid,39,mid,163,white,2);
+        dot(g,mid,101,4,white);
         g.setColour(bg.withAlpha(.88f));
-        g.fillRoundedRectangle(x+w*.5f-66,float(ty),132.f,20.f,4.f);
-        label(g,table?"Frame   "+txt(k+2):grains?"Spray   "+txt(b+6):"Root note   "+txt(b),x,ty,w,20,white,13,centre);
-        if(table) foot(x,w,"First frame","Last frame");
-        else foot(x,w,"Start   "+txt(b+1),"Length   "+txt(b+2));
+        g.fillRoundedRectangle(x+w*.5f-66,45.f,132.f,20.f,4.f);
+        label(g,"Spray   "+txt(b+6),x,45,w,20,white,13,centre);
+        foot(x,w,"Start   "+txt(b+1),"Grain span   "+txt(b+2));
     };
     const int selected=orbitGenerator(page);
     if(selected>=0){
@@ -518,7 +545,7 @@ struct OrbitMouse {
     using S=juce::String;
     int moving=-1, depth=-1, depthStart=0;
     bool copy=false;
-    int laneDrag=-1;
+    int laneDrag=-1, tableDrag=-1;
     int sampleDrag=-1, sampleWidth=0;
     float loopEnd=0;
     static S group(int i){return "Generator "+S(i+1);}
@@ -685,6 +712,12 @@ struct OrbitMouse {
         const auto& o=static_cast<const Orbit&>(p.e);
         const int page=orbitLayout(o,p.dev.page),i=orbitGenerator(page);
         int x=ev.x-p.plot.getX(),y=ev.y-p.plot.getY();
+        if(i>=0&&int(o.p(o.osc[i]))==6&&!ev.mods.isPopupMenu()&&x>=14&&x<=464&&y>=35&&y<=167){
+            tableDrag=o.osc[i]+2;
+            p.remember();p.drag=tableDrag;
+            o.controls[size_t(tableDrag)].parameter->beginChangeGesture();
+            return drag(p,ev);
+        }
         if((page==6||(i>=0&&int(o.p(o.osc[i]))==9))&&!ev.mods.isPopupMenu()){
             const int width=page==6?338:442;
             if(x>=11&&x<=25+width&&y>=34&&y<=168){
@@ -781,6 +814,10 @@ struct OrbitMouse {
         return false;
     }
     template<class P> bool drag(P& p,const juce::MouseEvent& ev){
+        if(tableDrag>=0){
+            p.set(tableDrag,Orbit::clip(float(ev.x-p.plot.getX()-18)/442.f));
+            p.repaint();return true;
+        }
         if(sampleDrag>=0){
             const auto& o=static_cast<const Orbit&>(p.e);
             const float x=Orbit::clip(float(ev.x-p.plot.getX()-18)/sampleWidth);
@@ -802,6 +839,7 @@ struct OrbitMouse {
         p.hint=copy?"Drop on a generator to copy":"Drop on a generator to move";p.repaint();return true;
     }
     template<class P> bool up(P& p,const juce::MouseEvent& ev){
+        if(tableDrag>=0){tableDrag=-1;p.finish();return true;}
         if(sampleDrag>=0){
             const auto& o=static_cast<const Orbit&>(p.e);
             if(sampleDrag==o.loopStart)o.controls[size_t(o.loopStart+1)].parameter->endChangeGesture();

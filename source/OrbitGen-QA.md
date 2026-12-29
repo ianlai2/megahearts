@@ -32,6 +32,7 @@ The increment was measured to a fraction of one float step for every note, using
 The best rule found: x = float(float(n * float(1/12)) - 5.75), 2^x by rounding x to the nearest whole number i, then a degree-7 Taylor polynomial of the rest in float (Horner, no fused multiply-add), times 2^i, times 440 in float.
 It matches 91 of 97 notes exactly. Notes 23, 26, 35, 38, 47 and 100 are one or two float steps off. That is a pitch error of about 1e-7 relative, which makes a slow phase drift: about -95 dBFS after one second on bright tones.
 Increment: wavetable float(f / rate); sampler float(f * float(1/rate)). Each choice was checked: the other one breaks the held-out null.
+The analog oscillator also divides (2026-12-28, from saved recordings, `work/orbitgen/fq11.py`): triangle note 91 at 48 and 96 kHz, where the two roundings differ, sits exactly on the division (1.00 of the way from the product to the quotient), and the saw chord's note 55 at 48 kHz was flat by the 2.24e-5 Hz the product loses. In all 34 other triangle and kernel recordings the two give the same float. The recordings hold none of the six inexact notes, so those stay open.
 
 ## Wavetable: model found, C++ not yet proven on held-out cases (model `work/orbitgen/wt.py`, code `WavetableBank`, `WavetableVoice`)
 1. Frames are 2048 samples. A file with fewer than 256 frames was silent in the reference (1, 2, 4 and 16 tried), so all tests use 256.
