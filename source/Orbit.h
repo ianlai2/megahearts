@@ -17,6 +17,8 @@ struct Orbit final : Engine
     static constexpr int poly = 64, stacks = orbitdsp::Unison::maxVoices, routes = 12, slots = 64;
     static constexpr float tau = 6.283185307179586f;
     static constexpr int generators=32, controlsMax=1024, midiRows=4;
+    int groupId[generators]{};
+    int groupOf(int i)const{return juce::jlimit(0,generators,juce::roundToInt(p(groupId[i])));}
     int rank[generators]{}, extraSource[3]{}, ccBase=0;
     int playing[generators]{}, playingCount=0, lastType[generators]{};
     // IDs stay with the physical slot. Sorting the rank controls leaves the
@@ -249,6 +251,9 @@ struct Orbit final : Engine
         add("Sample","Crossfade",0,1,0,0);
         tablePhase=add("Sample","WT phase",-.5f,.5f,0,0);
         tableLimit=add("Sample","WT limit",2000,48000,22050,0,"Hz");
+        // Editor membership is independent of signal order and modulation IDs.
+        for(int i=0;i<generators;++i)
+            groupId[i]=add("Generator "+Str(i+1),"Group",0,generators,0,1);
         for(int k=hostEnd;k<int(controls.size());++k){
             auto& c=at(k);
             // Preserve every continuous value in presets. Readout precision is
@@ -325,6 +330,9 @@ struct Orbit final : Engine
         // Left channel at quarter resolution, used only for table previews.
         std::vector<float> tablePoints;
     };
+    // Transient transport for the shared sample. Only the audio thread touches
+    // readers. Seeking held notes leaves the saved offset and future notes alone.
+    std::atomic<float> seekRequest{-1.f}, playCursor{-1.f};
     std::shared_ptr<const Overview> overview;
     std::shared_ptr<const Overview> sampleOverview()const{return std::atomic_load(&overview);}
     struct SampleData {
@@ -396,6 +404,7 @@ struct Orbit final : Engine
         {
             juce::SpinLock::ScopedLockType lock(waveLock);
             next.swap(audio);
+            seekRequest.store(-1.f);playCursor.store(-1.f);
         }
         std::atomic_store(&overview,std::shared_ptr<const Overview>(std::move(view)));
     }
@@ -424,6 +433,7 @@ struct Orbit final : Engine
     struct Generator {
         double travel[stacks]{}, origin[stacks]{}; // cycles since note start, start phase
         float previous=0, noise=0, oldNoise=0, timer=0;
+        float seekStart=-1.f;
         orbitgen::SamplerVoice readers[stacks];
         orbitgen::WavetableVoice wave[stacks];
         Grain grains[8];
@@ -490,6 +500,7 @@ struct Orbit final : Engine
     Layout layouts[generators];
     float lastNote=-1, increment[2]{};
     void startStack(Generator& gen,int i,int first=0)const{
+        if(first==0)gen.seekStart=-1.f;
         for(int j=first;j<specs[i].count;++j){
             const double phase=layouts[i][size_t(j)].phase;
             gen.travel[j]=gen.origin[j]=phase;
@@ -700,7 +711,8 @@ struct Orbit final : Engine
         Pair sum;
         if(type==10) sum=granulate(gen,orbitgen::phaseStep(f,sr)*audio->rate/rootHz,shape);
         else if(type==9){
-            const auto settings=samplerSettings();
+            auto settings=samplerSettings();
+            if(gen.seekStart>=0)settings.start=gen.seekStart;
             for(int j=0;j<n;++j){
                 const auto& layer=layouts[i][size_t(j)];
                 const float step=orbitgen::phaseStep(float(f*layer.ratio),sr);
@@ -878,7 +890,31 @@ struct Orbit final : Engine
         routeVoice(v,buses,mods+3+5*generators,
                    amp*(1-val[velocitySens]*(1-v.velocity))*clip(1+mods[1],0,2),mods[2],frame);
     }
+    // Show the main read head of the newest held voice, once per block.
+    // During crossfades this tracks the main leg, not the blended second read.
+    float cursorPosition(int slot)const{
+        const Voice* newest=nullptr;
+        for(const auto& v:voices)if(v.note>=0&&!v.releasing&&(!newest||v.id>newest->id))newest=&v;
+        if(!newest||!audio->count)return -1;
+        const auto& gen=newest->gen[slot];
+        const auto s=samplerSettings();
+        const double perCycle=audio->rate/(double(rootHz)*audio->count);
+        double pos=(gen.seekStart>=0?gen.seekStart:s.start)+gen.readers[0].cycles*perCycle;
+        const double a=s.loopStart,n=std::min(1.-a,std::max(perCycle,double(s.loopLength)));
+        using Loop=orbitgen::Loop;
+        if(s.loop!=Loop::off&&n*audio->count>=1&&pos>=a+n){
+            const double past=pos-a-n;
+            if(s.loop==Loop::pingPong)pos=a+std::abs(n-std::fmod(past,2*n));
+            else if(s.loop==Loop::reverse){
+                const double fade=std::min(n*s.crossfade,1.-a-n),since=past-(n-.5*fade);
+                pos=since<0?a+n-past:a+n+fade-std::fmod(since,n);
+            }
+            else pos=a+std::fmod(past,n);
+        }
+        return s.loop==Loop::off&&pos>=1?-1.f:clip(float(pos));
+    }
     void prepare(double rate,int) override {
+        seekRequest.store(-1.f);playCursor.store(-1.f);
         sr=float(rate); counter=0; lastNote=-1; seed=27; firstBlock=true;
         for(auto& v:voices) v=Voice{};
         for(auto& channel:channels) channel=Channel{};
@@ -936,7 +972,18 @@ struct Orbit final : Engine
             }
             lastType[i]=type;
         }
-        for(int slot=0;slot<playingCount;++slot)playing[slot]=orderedSlots.ids[slot];
+        const float seek=seekRequest.exchange(-1.f,std::memory_order_relaxed);
+        int sampler=-1;
+        for(int slot=0;slot<playingCount;++slot){
+            const int i=playing[slot]=orderedSlots.ids[slot];
+            if(int(val[osc[i]])!=9)continue;
+            if(sampler<0)sampler=i;
+            if(seek>=0&&audio->count)for(auto& v:voices)if(v.note>=0&&!v.releasing){
+                auto& gen=v.gen[i];
+                gen.seekStart=clip(seek);
+                for(int j=0;j<specs[i].count;++j)gen.readers[j].start(layouts[i][size_t(j)].phase);
+            }
+        }
         // Each note plays at a quarter of full scale at unity gain, like the
         // reference's default output module. No output limiting, also like it.
         float gain=.25f*hosttext::gainAmp(val[masterGain]);
@@ -958,5 +1005,6 @@ struct Orbit final : Engine
             l[frame]=out.l*gain;
             r[frame]=out.r*gain;
         }
+        playCursor.store(sampler>=0?cursorPosition(sampler):-1.f,std::memory_order_relaxed);
     }
 };

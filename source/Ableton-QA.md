@@ -88,6 +88,65 @@ Totals, 01:29 to 18:55: Fold start of playback 26/30 to 29/30, vqa-ember Fold fi
 
 Worse than 01:29, four cases: Fold fs13 smooth -122.9 to -119.6 (now a miss), fs0 smooth -137.5 to -132.5, s2 Frame 0.5 at blocks of 100 -138.5 to -135.0, s2 Smooth 0.8 at blocks of 512 -135.0 to -133.6. Only the first crosses the bar.
 
+## Recorded references for Ember, Drift, Vertex, Divide and Relay (Dec 28 19:21 build, no live reference)
+
+This section holds an offline replay on snapshot snap-1228-1921-1. Recorded reference output from Dec 18 was nulled against our plugin. No Kilohearts plugin was loaded, and Ableton Live was not used. Bar: -120 dBFS peak. "Round 8 build" is our Dec 19 00:00 build: round 8 ran on it, and the copies match the md5 values in round 8. Scripts are in work/replay/: live_replay.py, ember_fat_replay.py, srqa_replay.py and vs8.py.
+
+**Live exports from Dec 18.** These are files exported from Live, with the dry input exported beside them. On Dec 18, the Live render of each reference was sample-identical to an offline render with the same settings. So the offline procedure reproduces the recording exactly. Setting A and setting B are the raw values listed under "Check in Ableton Live". Worst residual over impulse, sweep, pink noise and drums:
+
+| Pair | Setting, rate | Reference minus input | Round 8 build | 19:21 build |
+| --- | --- | --- | --- | --- |
+| Divide | default, 44.1 kHz | +3.6 | -129.8 | -132.4 PASS |
+| Divide | setting A, 44.1 kHz | +4.5 | -138.5 | -138.5 PASS |
+| Divide | setting B, 96 kHz | +5.5 | -132.7 | -135.6 PASS |
+| Drift | default, 44.1 kHz | +3.8 | -134.9 | -134.9 PASS |
+| Drift | setting A, 44.1 kHz | +3.7 | -144.5 | -144.5 PASS |
+| Drift | setting B, 96 kHz | +7.5 | -150.5 | -150.5 PASS |
+| Ember | default, 44.1 kHz | -2.3 | -134.9 | -134.9 PASS |
+| Ember | setting A, 44.1 kHz | -0.3 | -132.4 | -132.4 PASS |
+| Ember | setting B, 96 kHz | -3.4 | -132.4 | -132.4 PASS |
+| Vertex | default, 44.1 kHz | -134.9 | exact | exact |
+| Vertex | default, 96 kHz | -144.5 | exact | exact |
+
+The Vertex rows are weak evidence: at its default, Slice EQ changes its input by only -135 to -145 dBFS.
+
+**Other recordings**
+
+| Pair | Recording | Cases | Pass, 19:21 build | Worst | Round 8 build |
+| --- | --- | --- | --- | --- | --- |
+| Ember | vqa-ember/fat collect2 (rich test signal; Drive 0 to 100 by Fuzz 0 to 100; 48 kHz) | 20 | 20 | -138.1 | same |
+| Ember | vqa-ember/fat collect3 (the same signal plus steady sines; five Drive values) | 5 | 5 | -140.6 | same |
+| Ember | vqa-ember/fat curves (mixed signal; 16 Drive and Fuzz settings) | 16 | 16 | -141.0 | same |
+| Relay | srqa_pairs (DC input, settled output at 300 random Gain and Pan pairs of lane 1) | 3 arrays, 1500 values | 3 | -126.4 | same |
+| Relay | srqa_gainbits (DC input, 60 Gain values and 60 Pan values) | 2 arrays, 180 values | 2 | -138.5 | same |
+
+For the three Ember files, the input rebuilt from the writer's code equals the stored input sample for sample. The settings rebuilt for the Relay files equal the stored settings. Each writer script was last saved just before its data file was written. The Relay files hold settled DC levels, not audio streams.
+
+**Not usable**
+
+| Recording | Why |
+| --- | --- |
+| Relay Live exports (default, 44.1 and 96 kHz) | the reference equals its input exactly |
+| Vertex b-tables-eq/probe/osflat_v (2x oversampling, noise) | its recording helper (nullv.py) was edited after the file was written, so the call order is not exactly known |
+| emberref*.npy (ten files, Dec 17) | no writer script found, so the input is unknown |
+| vqa-ember/fat collect1, nodes, th*, knots*, q_*, ud*.pkl, wd*.pkl, urows.pkl | derived data (kernels, fits, rounding steps, lags), not reference audio |
+| vqa-ember/fat qa.*.json, s3.*.json | results and checksums only |
+| vqa-ember/fatb | the same data files as vqa-ember/fat |
+
+Drift and Divide have no recordings other than the Live exports.
+
+**Second check, not against the reference: today's build against the round 8 build.** These are the round 8 sweep settings: the default, three points on each audible control and 12 seeded random sets. Each runs at 44.1, 48 and 96 kHz, with four inputs and blocks of 512. This shows whether our sound changed since the last valid comparison. It does not show a match with the reference. The moving-control, start-of-playback and Aux tests of round 8 were not repeated.
+
+| Pair | Renders | Identical | Worst difference (new minus old) |
+| --- | --- | --- | --- |
+| Relay | 732 | 732 | none |
+| Ember | 336 | 336 | none |
+| Vertex | 732 | 732 | none |
+| Drift | 264 | 252 | -138.5 (rand8, 44.1 kHz, drums) |
+| Divide | 732 | 592 | -122.6 (rand1, 44.1 kHz, sweep); 54 of 61 settings differ, most by about -123 |
+
+Relay, Ember and Vertex sound exactly as they did in round 8. Drift changed slightly, at -138.5 or below. Divide changed in most settings by up to -122.6 dBFS. On the Live exports, that change moves Divide 2.6 to 2.9 dB closer to the reference.
+
 ## Check in Ableton Live (13:27 build)
 
 All ten plugins appear in Live's browser under Prism Works and nine were loaded next to their reference (Orbit was not). Audio was exported from Live as 32-bit float, without normalising or dither. The dry track came back sample-identical to the input file.

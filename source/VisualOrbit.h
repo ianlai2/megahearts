@@ -3,7 +3,7 @@
 namespace pwvis
 {
 // Orbit (id 6). Paint reads only parameter atomics (Engine::p), the control
-// metadata, Engine::viewRate and the immutable imported-wave overview.
+// metadata, atomic view rate and play head, and the immutable wave overview.
 // Editor pages are the control groups in order of first appearance (as in
 // Editor.h). Map the page's group name to this visual's layout, so a change in
 // control order cannot show the wrong panel.
@@ -74,6 +74,16 @@ struct OrbitEnvelopeView {
         if(t<sustain)return s.sustain+(1-s.sustain)*fall(1000*s.decay,.99f*s.decayFalloff,rate,t-held);
         if(t<off)return s.sustain;
         return s.sustain*fall(1000*s.release,s.releaseFalloff,rate,t-off);
+    }
+    juce::Point<float> curve(int x,int i)const{
+        const float t=.5f*(i==0?start+peak:i==1?held+sustain:off+end);
+        return {x+scale*t,161-120*value(t)};
+    }
+    bool visibleCurve(int x,int i)const{
+        const auto mid=curve(x,i);
+        for(int k=0;k<3;++k)
+            if(mid.getDistanceFrom(point(x,k))<10 || (k<i&&mid.getDistanceFrom(curve(x,k))<10))return false;
+        return true;
     }
     juce::Point<float> point(int x,int i)const{
         return {x+scale*(i==0?peak:i==1?sustain:off),i==0?41.f:161-120*s.sustain};
@@ -183,8 +193,18 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             line(g,pos.x,pos.y,pos.x,162,accent.withAlpha(.35f));
             dot(g,pos.x,pos.y,3,white);
         }
-        foot(x,338,"A   "+txt(idx),"R   "+txt(idx+3));
-        label(g,"D   "+txt(idx+1),x+104,172,130,20,muted,12.f,centre);
+        // Keep a second target in the footer when stages flatten or coincide.
+        for(int j=0;j<3;++j){
+            auto mark=[&](juce::Point<float> c){
+                dot(g,c.x,c.y,4.5f,accent);
+                dot(g,c.x,c.y,2.7f,bg);
+            };
+            const auto mid=view.curve(x,j);
+            if(view.visibleCurve(x,j))mark(mid);
+            const int left=x+114*j;
+            mark({float(left+5),182.f});
+            label(g,S(j==0?"A   ":j==1?"D   ":"R   ")+txt(idx+(j==2?3:j)),left+16,172,94,20,muted,12.f);
+        }
     };
     auto region = [&](int x,int w,int k,S name) {
         const int b=o.sample;
@@ -251,7 +271,7 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
                     for(int n=first;n<last;++n){lo=std::min(lo,view->low[n]);hi=std::max(hi,view->high[n]);}
                     g.drawVerticalLine(x+j,101-48*std::min(1.f,hi),102-48*std::max(-1.f,lo));
                 }
-            }else label(g,"Open a WAV to see the sample",x,88,w,24,muted,14,centre);
+            }else label(g,"Open a WAV or FLAC to see the sample",x,88,w,24,muted,14,centre);
             if(enabled){
                 for(float edge:{left,rightEdge}){
                     line(g,edge,40,edge,159,accent,1.5f);
@@ -260,6 +280,13 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
             }
             line(g,cursor,40,cursor,162,white,1.5f);
             dot(g,cursor,44,4,white);
+            const float head=o.playCursor.load(std::memory_order_relaxed);
+            if(view&&head>=0){
+                const float at=x+w*head;
+                line(g,at,56,at,144,bg,4);
+                line(g,at,56,at,144,accent,2);
+                dot(g,at,101,6,bg);dot(g,at,101,4,accent);
+            }
             const S info=view?(view->truncated?"First 3M frames":S(view->frames/view->rate,2)+" s"):"No file";
             foot(x,w,"Start   "+S(100*start,1)+"%",info);
             if(enabled)label(g,"Loop  "+S(100*loop,1)+" - "+S(100*end,1)+"%",x+94,172,w-193,20,accent,12,centre);
@@ -336,27 +363,42 @@ inline void orbit(juce::Graphics& g, int, const Engine& e, juce::Colour accent, 
         label(g,"GENERATORS   "+S(order.count)+" / 32",495,7,144,23,white,13,juce::Justification::centredLeft,true);
         g.setColour(accent.withAlpha(.14f));g.fillRoundedRectangle(650,7,72,23,4);
         label(g,"+ ADD",650,7,72,23,order.count<32?accent:muted,13,centre,true);
+        const bool noFile=!o.sampleOverview();
         if(!order.count)label(g,"Add a generator to begin",492,56,230,25,muted,14,centre);
         for(int j=0;j<4&&top+j<order.count;++j){
             int i=order.ids[top+j],idx=o.osc[i],y=34+25*j;
             auto ink=i==selected?accent:white;
             g.setColour(i==selected?accent.withAlpha(.16f):grid.withAlpha(.55f));
             g.fillRoundedRectangle(494.f,float(y),228,23,3);
-            label(g,S(i+1)+"  "+opt(idx),502,y,101,23,ink,13);
-            label(g,opt(idx+3),605,y,85,23,muted,12,right);
+            int source=orbitFrom(o,i),kind=ip(idx),group=o.groupOf(i);
+            const bool missing=(source>=0&&(source>=Orbit::generators||!ip(o.osc[source])))||
+                               (noFile&&(kind==6||kind==9||kind==10));
+            if(missing){
+                const juce::Colour red(0xffff6266);
+                line(g,497,y+11.f,508,y+11.f,red,2);
+                line(g,503,y+6.f,508,y+11.f,red,2);
+                line(g,503,y+16.f,508,y+11.f,red,2);
+            }
+            label(g,S(i+1)+"  "+opt(idx),512,y,88,23,ink,13);
+            if(group){
+                g.setColour(accent.withAlpha(.18f));g.fillRoundedRectangle(601.f,y+3.f,30,17,4);
+                label(g,"G"+S(group),601,y,30,23,accent,12,centre,true);
+            }
+            label(g,opt(idx+3),632,y,60,23,muted,12,right);
             label(g,"x",695,y,26,23,ink,14,centre,true);
         }
         const int m=o.xmod+4*selected,from=orbitFrom(o,selected);
         const bool linked=from>=0&&from<Orbit::generators;
-        const S mod=linked?"Gen "+S(from+1)+"  /  "+opt(m+1):S("+ AUDIO MOD");
-        label(g,mod,495,137,157,22,accent,13,juce::Justification::centredLeft,true);
+        const bool missing=linked&&!ip(o.osc[from]);
+        const S mod=missing?"Missing Gen "+S(from+1):linked?"Gen "+S(from+1)+"  /  "+opt(m+1):S("+ AUDIO MOD");
+        label(g,mod,495,137,157,22,missing?juce::Colour(0xffff6266):accent,13,juce::Justification::centredLeft,true);
         label(g,linked?S(p(m+2)*100,1)+"%":S(),650,137,72,22,white,12,right);
         line(g,498,169,718,169,grid,4);line(g,608,163,608,175,muted);
         if(linked){
             float x=608+110*p(m+2);
             line(g,608,169,x,169,accent,3);dot(g,x,169,3,white);
         }
-        label(g,"Drag to move   /   Ctrl-drag to copy",493,179,230,18,muted,12,centre);
+        label(g,"Ctrl-drag copies   /   Right-click groups",493,179,230,18,muted,12,centre);
     } else if(page==24){
         title(18,704,"MIDI CC MODULATORS","Click Learn, then move a controller");
         for(int i=0;i<Orbit::midiRows;++i){
@@ -546,8 +588,12 @@ struct OrbitMouse {
     int moving=-1, depth=-1, depthStart=0;
     bool copy=false;
     int laneDrag=-1, tableDrag=-1;
+    int curveDrag=-1, curveY=0;
+    float curveStart=0;
     int sampleDrag=-1, sampleWidth=0;
-    float loopEnd=0;
+    float loopEnd=0, loopX=0, loopMinimum=0;
+    int sampleX=0;
+    bool seeking=false;
     static S group(int i){return "Generator "+S(i+1);}
     template<class P> void filter(P& p){
         const auto& o=static_cast<const Orbit&>(p.e);
@@ -598,6 +644,7 @@ struct OrbitMouse {
         for(int j=0;j<3;++j)reset(o.unison[i]+j);
         for(int j=0;j<4;++j)reset(o.xmod+i*4+j);
         if(i<3)reset(o.extraSource[i]);
+        reset(o.groupId[i]);
         for(int j=0;j<Orbit::generators;++j){
             if(orbitFrom(o,j)==i)route(p,o,j,-1);
             if(j<3&&int(o.p(o.extraSource[j]))==i+1)p.set(o.extraSource[j],0);
@@ -621,6 +668,7 @@ struct OrbitMouse {
         while(i<Orbit::generators&&o.p(o.osc[i])!=0)++i;
         if(i>=Orbit::generators)return;
         p.remember();
+        p.set(o.groupId[i],src>=0?float(o.groupOf(src)):0.f);
         int b=o.osc[i],m=o.xmod+i*4;
         for(int j=1;j<12;++j)p.set(b+j,src<0?o.controls[size_t(b+j)].initial:o.p(o.osc[src]+j));
         for(int j=0;j<3;++j)p.set(o.unison[i]+j,src<0?o.controls[size_t(o.unison[i]+j)].initial:o.p(o.unison[src]+j));
@@ -638,9 +686,50 @@ struct OrbitMouse {
         menu.addItem(1,"Copy generator",o.displayOrder().count<Orbit::generators);
         menu.addItem(2,"Remove generator");
         menu.addItem(3,"Move to first");menu.addItem(4,"Move to last");
+        const int current=o.groupOf(i);
+        auto order=o.displayOrder();
+        bool used[Orbit::generators+1]{};
+        for(int j=0;j<order.count;++j)used[o.groupOf(order.ids[j])]=true;
+        juce::PopupMenu groups;
+        for(int n=1;n<=Orbit::generators;++n)if(!used[n]){
+            groups.addItem(100+n,"New group G"+S(n));break;
+        }
+        for(int n=1;n<=Orbit::generators;++n)if(used[n])
+            groups.addItem(100+n,"Join G"+S(n),n!=current,n==current);
+        if(current){
+            groups.addSeparator();
+            groups.addItem(100,"Leave G"+S(current));
+            groups.addItem(201,"Move group to first");
+            groups.addItem(202,"Move group to last");
+            groups.addItem(203,"Ungroup all in G"+S(current));
+            juce::PopupMenu outputs;
+            const auto& options=o.controls[size_t(o.osc[i]+3)].options;
+            for(int j=0;j<options.size();++j)outputs.addItem(210+j,options[j]);
+            groups.addSubMenu("Route G"+S(current)+" to",outputs);
+        }
+        menu.addSubMenu("Generator group",groups);
         p.popup(menu,where,[&p,&o,i](int id){
             auto list=o.displayOrder();int pos=list.index(i);
             if(!id||pos<0)return;
+            if(id>=100&&id<=100+Orbit::generators){
+                p.remember();p.set(o.groupId[i],float(id-100));p.repaint();return;
+            }
+            if(id>=201&&id<=214){
+                const int target=o.groupOf(i);
+                if(!target)return;
+                p.remember();
+                if(id<=202){
+                    std::stable_partition(list.ids.begin(),list.ids.begin()+list.count,
+                        [&](int slot){return (o.groupOf(slot)==target)==(id==201);});
+                    rank(p,o,list);select(p,i);
+                }else for(int j=0;j<list.count;++j){
+                    const int slot=list.ids[j];
+                    if(o.groupOf(slot)!=target)continue;
+                    if(id==203)p.set(o.groupId[slot],0);
+                    else if(id>=210)p.set(o.osc[slot]+3,float(id-210));
+                }
+                p.repaint();return;
+            }
             if(id==1)insert(p,o,int(o.p(o.osc[i])),i,pos+1);
             if(id==2)remove(p,o,i);
             if(id==3||id==4){
@@ -721,6 +810,10 @@ struct OrbitMouse {
         if((page==6||(i>=0&&int(o.p(o.osc[i]))==9))&&!ev.mods.isPopupMenu()){
             const int width=page==6?338:442;
             if(x>=11&&x<=25+width&&y>=34&&y<=168){
+                if(y>=68&&y<=134&&o.playCursor.load(std::memory_order_relaxed)>=0){
+                    sampleWidth=width;seeking=true;
+                    return drag(p,ev);
+                }
                 const float a=o.p(o.loopStart);
                 const auto view=o.sampleOverview();
                 const float cycle=view?float(view->rate/(view->frames*double(orbitgen::noteHz(o.p(o.sample))))):0.f;
@@ -730,7 +823,12 @@ struct OrbitMouse {
                 const float dl=std::abs(px-width*a),dr=std::abs(px-width*loopEnd);
                 const bool edge=looping&&y>=60&&(y>=139||std::min(dl,dr)<=7);
                 sampleDrag=edge?o.loopStart+int(dr<dl):o.sample+1;
-                sampleWidth=width;p.remember();
+                sampleWidth=width;sampleX=ev.x;loopMinimum=std::max(.00001f,cycle);
+                loopX=edge?(sampleDrag==o.loopStart?a:loopEnd):o.p(sampleDrag);
+                // Anchor on the handle for fine motion. Keep the anchor when
+                // Shift changes mid-gesture instead of jumping to the pointer.
+                if(!ev.mods.isShiftDown())loopX=Orbit::clip(px/width);
+                p.remember();
                 o.controls[size_t(sampleDrag)].parameter->beginChangeGesture();
                 if(sampleDrag==o.loopStart)o.controls[size_t(o.loopStart+1)].parameter->beginChangeGesture();
                 p.drag=sampleDrag;
@@ -742,16 +840,33 @@ struct OrbitMouse {
             const float rate=std::max(1.f,float(o.viewRate.load()));
             for(int set=0;set<(page==5?1:2);++set){
                 const OrbitEnvelopeView view(o,set,rate);
+                const int origin=set||page==5?384:18;
                 for(int j=0;j<3;++j){
                     const auto hit=view.point(set||page==5?384:18,j);
                     const float d=hit.getDistanceFrom({float(x),float(y)});
                     if(d>=best)continue;
-                    best=d;p.envDrag=j;p.envSet=set;
+                    best=d;p.envDrag=j;p.envSet=set;curveDrag=-1;
                     p.envStart=p.envValues(set);
                     const float stretch=j==2?(view.end-view.off)/p.envStart[3]:
                         (j==1&&view.s.sustain<1?(view.sustain-view.held)/p.envStart[1]:1.f);
                     p.envScale=view.scale*std::max(.001f,stretch);
                 }
+                for(int j=0;j<3;++j){
+                    const auto mid=view.curve(origin,j);
+                    const bool footer=y>=171&&y<195&&x>=origin+114*j&&x<origin+114*j+110;
+                    if(!footer&&!view.visibleCurve(origin,j))continue;
+                    const float d=footer?0.f:mid.getDistanceFrom({float(x),float(y)});
+                    if(d>=best)continue;
+                    best=d;p.envDrag=-1;curveDrag=o.shapeEnv[set]+2+j;
+                }
+            }
+            if(curveDrag>=0){
+                p.remember();
+                if(ev.getNumberOfClicks()>1){p.set(curveDrag,0);curveDrag=-1;p.repaint();return true;}
+                curveStart=o.p(curveDrag);curveY=ev.y;
+                p.drag=curveDrag;o.controls[size_t(curveDrag)].parameter->beginChangeGesture();
+                p.hint="Drag vertically for curvature   /   Shift for fine control   /   Double-click to reset";
+                p.repaint();return true;
             }
             if(p.envDrag>=0){p.remember();p.downAt=ev.getPosition();}
             return true;
@@ -798,7 +913,8 @@ struct OrbitMouse {
             int pos=orbitTop(list,i)+(y-34)/25;
             if(pos>=list.count)return false;
             int j=list.ids[pos];
-            if(ev.mods.isPopupMenu())menu(p,o,j,ev.getScreenPosition());
+            if(ev.mods.isPopupMenu()||(x>=601&&x<631&&o.groupOf(j)&&!ev.mods.isCommandDown()&&!ev.mods.isCtrlDown()))
+                menu(p,o,j,ev.getScreenPosition());
             else if(x>=695)remove(p,o,j);
             else {moving=j;copy=ev.mods.isCommandDown()||ev.mods.isCtrlDown();}
             return true;
@@ -814,21 +930,39 @@ struct OrbitMouse {
         return false;
     }
     template<class P> bool drag(P& p,const juce::MouseEvent& ev){
+        if(seeking){
+            auto& o=static_cast<Orbit&>(p.e);
+            const float target=Orbit::clip(float(ev.x-p.plot.getX()-18)/sampleWidth);
+            o.seekRequest.store(target,std::memory_order_relaxed);
+            p.hint="Seek held notes   "+S(target*100,1)+" %   /   Drag top handle for offset";
+            p.repaint();return true;
+        }
+        if(curveDrag>=0){
+            const auto& o=static_cast<const Orbit&>(p.e);
+            const bool attack=curveDrag==o.shapeEnv[0]+2||curveDrag==o.shapeEnv[1]+2;
+            const float change=(curveY-ev.y)*(ev.mods.isShiftDown()?.001f:.01f);
+            p.set(curveDrag,curveStart+(attack?change:-change));
+            curveY=ev.y;curveStart=o.p(curveDrag);
+            p.hint=o.controls[size_t(curveDrag)].label+"   "+S(curveStart,3);
+            p.repaint();return true;
+        }
         if(tableDrag>=0){
             p.set(tableDrag,Orbit::clip(float(ev.x-p.plot.getX()-18)/442.f));
             p.repaint();return true;
         }
         if(sampleDrag>=0){
             const auto& o=static_cast<const Orbit&>(p.e);
-            const float x=Orbit::clip(float(ev.x-p.plot.getX()-18)/sampleWidth);
+            const bool fine=ev.mods.isShiftDown();
+            const float x=loopX=Orbit::clip(loopX+(fine?.1f:1.f)*(ev.x-sampleX)/sampleWidth);
+            sampleX=ev.x;
             if(sampleDrag==o.loopStart){
-                const float a=std::min(x,std::max(0.f,loopEnd-.00001f));
+                const float a=std::min(x,std::max(0.f,loopEnd-loopMinimum));
                 p.set(o.loopStart,a);
                 auto* length=o.controls[size_t(o.loopStart+1)].parameter;
                 length->setValueNotifyingHost(length->convertTo0to1(loopEnd-a));
-            }else if(sampleDrag==o.loopStart+1)p.set(sampleDrag,std::max(.00001f,x-o.p(o.loopStart)));
+            }else if(sampleDrag==o.loopStart+1)p.set(sampleDrag,std::max(loopMinimum,x-o.p(o.loopStart)));
             else p.set(sampleDrag,x);
-            p.hint="Drag the top handle for start or the lower handles for loop bounds";
+            p.hint="Top: offset   /   Bottom: loop bounds   /   Shift: fine adjustment";
             p.repaint();return true;
         }
         if(depth>=0){
@@ -839,6 +973,8 @@ struct OrbitMouse {
         p.hint=copy?"Drop on a generator to copy":"Drop on a generator to move";p.repaint();return true;
     }
     template<class P> bool up(P& p,const juce::MouseEvent& ev){
+        if(seeking){seeking=false;p.hint={};p.repaint();return true;}
+        if(curveDrag>=0){curveDrag=-1;p.finish();p.hint={};p.repaint();return true;}
         if(tableDrag>=0){tableDrag=-1;p.finish();return true;}
         if(sampleDrag>=0){
             const auto& o=static_cast<const Orbit&>(p.e);
