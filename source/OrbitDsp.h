@@ -114,7 +114,9 @@ struct Envelope {
     float tick(const Settings& s, float sampleRate, bool held) {
         const float dt = 1 / sampleRate, range = 1 - s.sustain;
         if (!held) {
-            float next = s.sustain > 0 ? fall(level / s.sustain, s.releaseFalloff, dt / s.release) * s.sustain : 0;
+            // The release curve runs from max(sustain, 0.01) down to 0 (the 0.01 floor was measured with a sustain of 0.0064).
+            const float base = std::max(s.sustain, .01f);
+            float next = fall(level / base, s.releaseFalloff, dt / s.release) * base;
             if (level > s.sustain && range > 0) next = std::min(next, decayed(s, range, dt));
             level = std::max(next, 0.f);
             if (level <= 0) active = false;

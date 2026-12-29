@@ -96,11 +96,12 @@ inline float at(float u) {
 
 // Band-limited triangle at `phase` (in cycles), `dt` cycles per sample: the exact
 // average of the ideal triangle over one sample, then a 15-tap half-band filter
-// at twice the sample rate. It has no delay and keeps no state. The wave is -1 at
-// phase 0 and +1 at `peak` (0..1). The five tap values were fitted to audio
-// measurements of the reference synth.
+// at twice the sample rate (a Hann-windowed sinc, not normalised, so its gain is
+// 1.000237; the fitted taps gave 1.000238). It has no delay and keeps no state. The wave is
+// -1 at phase 0 and +1 at `peak` (0..1). No fitted numbers.
 inline float triangle(double phase, double dt, double peak = .5) {
-    constexpr double h0 = .50000786, h1 = .30870567, h3 = -.07957332, h5 = .02629618, h7 = -.00531357;
+    // h(k) = sinc(k/2)/2 * (1 + cos(pi*k/9))/2 at the odd k = 1, 3, 5 and 7; h(0) = 1/2.
+    constexpr double h0 = .5, h1 = .30871166867695, h3 = -.07957747154595, h5 = .02630359545146, h7 = -.00531931190592;
     // Integral of the ideal wave over the current cycle (0 at both ends).
     const auto integral = [peak](double p) {
         p -= std::floor(p);

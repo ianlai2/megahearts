@@ -5,7 +5,7 @@ Owners: mh-vqa-orbit for `OrbitStep.h`, `OrbitDsp.h` and this file; Codex for `O
 ## Summary
 - **Host surface: matches.** 95 parameters on both sides, with the same names, order, defaults and value text, except one open Glide Time text regression from `HostText.h`.
 - **Default state: matches.** Both are silent with notes held. Both report 0 samples of latency at 44.1, 48 and 96 kHz.
-- **Sound: the four basic waves match, with one exception.** One generator through one amplitude envelope was compared. 27 of 33 cases reach the -120 dBFS peak target. Sine and saw pass everywhere, and 50 % pulse passes everywhere. The misses are the triangle (about -91 to -120 dBFS) and the 25 % pulse (about -108 to -115 dBFS).
+- **Sound: the four basic waves match, with one exception.** One generator through one amplitude envelope was compared. 27 of 33 cases reach the -120 dBFS peak target. Sine and saw pass everywhere, and 50 % pulse passes everywhere. The misses are the triangle (about -91 to -120 dBFS; rechecked Dec 28, still a miss, see Triangle) and the 25 % pulse (about -108 to -115 dBFS).
 - **Most of the synth has not been compared with Phase Plant.** See "Not matched or not tested".
 
 ## Method
@@ -75,9 +75,14 @@ This shows only that no host parameter makes Orbit produce sound from its defaul
 - Behaviour items O1-O4 and O6 in `Behavior-spec.md` are not done here.
 
 ## Triangle
-Phase Plant's triangle is the ideal wave averaged over one output sample, then passed through a 15-tap half-band filter at twice the sample rate. Its corner kernel is piecewise constant, reaches exactly 4 samples each side and has no delay. `orbitstep::triangle()` computes this directly from five fitted tap values, and `Orbit.h` uses it. It is not an integrated version of the saw's step.
+Phase Plant's triangle is the ideal wave averaged over one output sample, then passed through a 15-tap half-band filter at twice the sample rate. Its corner kernel is piecewise constant, reaches exactly 4 samples each side and has no delay. `orbitstep::triangle()` computes this directly, and `Orbit.h` uses it. Since Dec 28 the taps are not fitted: they are a Hann-windowed sinc, h(k) = sinc(k/2)/2 x (1 + cos(pi k/9))/2 at the odd k up to 7, with h(0) = 1/2. These differ from the earlier fitted taps by less than 1e-5. The table below was measured with the fitted taps, on notes that were not used for the fit.
 
-The taps were fitted on notes 69, 81 and 91 at 48 kHz, so every case below is held out. Peak / RMS difference in dBFS:
+Rechecked Dec 28 against the Dec 18 recordings (`work/orbitqa/tri8.py` to `tri18.py`):
+- **Hann taps against fitted taps.** On the 18 cases not used for the fit, 2 pass with the Hann taps and 1 with the fitted ones. The worst case stays at -97 dBFS (note 45, 96 kHz), and the median at -110. On the offline Orbit build (`work/b-vqa-orbit`, tone renderer), the replay case `tri_low` nulls at -104.8 dBFS; the 18:55 build gave -104.5. Still a miss.
+- **A triangle from the saw's step integrated twice** (the minimum-phase corner, with its delay removed) nulls at -54 to -68 dBFS on notes 45, 69 and 81, so it is ruled out. The reference corner is symmetric and has no delay.
+- **The remaining error is rounding noise in the reference.** Few samples match bit for bit (about 1 % with every variant), and the noise does not grow over time. It is largest at mid-slope and near the top of the wave. Float32 versions of several integral forms (zero at both corners, centred on the top, wrapped to +-0.5 around the bottom) correlate with the reference noise at 0.1 to 0.5 at most, so the arithmetic order was not found. Recorded as a miss.
+
+Peak / RMS difference in dBFS:
 
 | Note | 44.1 kHz | 48 kHz | 96 kHz |
 | --- | --- | --- | --- |
@@ -107,12 +112,21 @@ Until `Orbit.h` calls these functions, the plugin still uses its older filter, e
 | --- | --- |
 | Filter, 7 types x 6 slopes at 1 kHz, used to find the design | 120 of 120 pass |
 | Filter, 51 held-out cases (random type, slope, cutoff, Q, gain; 3 rates) | 48 pass; misses -112, -112, -119 |
-| Envelope, 26 held-out cases (24 random in every setting, 3 rates) | 17 pass; worst miss -67, median of all -150 |
+| Envelope, 26 held-out cases (24 random in every setting, 3 rates) | 18 pass (17 before Dec 28); worst miss -83, median of all -150 |
 | Unison layouts | Pitch within 0.002 cents, gain within 0.003, start phase within 0.001 cycle, on all 37 that could be compared. Not tested as an audio null. |
 | Glide | Law only. A Python model of the law is at about -60 dBFS RMS, so it misses the target. `Glide` itself was not run. |
 
 - **Filter:** trapezoidal state-variable sections without oversampling. Passes and shelves are Butterworth designs of order 2 x slope with the sharpest pair scaled by Q. Peak and notch are Butterworth designs turned into band filters. No fitted numbers.
-- **Envelope:** attack is `t^(e^-c)`. A falling curve is `(1-t)^(e^c)` for negative curves and an exponential for positive ones. After a note-off the level follows the faster of the decay towards sustain and the release from sustain. The misses come from last-bit rounding that builds up, mostly where a curve ends steeply.
+- **Envelope:** attack is `t^(e^-c)`. A falling curve is `(1-t)^(e^c)` for negative curves and an exponential for positive ones. After a note-off the level follows the faster of the decay towards sustain and the release. The release is computed from the current level each sample and runs from max(sustain, 0.01) down to 0.
+- **Envelope recheck, Dec 28** (`work/orbitqa/env18.py` to `env25.py`):
+  - **Recording gain.** The curve output in these recordings has a gain of float32(0.24999997), not 0.25. With that gain, linear ramps match bit for bit, and the header matches the reference on a median of 94 % of the samples where the reference changes. This gain only affects the comparison, not the plugin.
+  - **Release floor.** With a sustain of 0.0064 (job 0), the release has the slope of a 0.01 normaliser, so the header now uses max(sustain, 0.01). Job 0 moved from -66.6 dBFS to a pass. This was chosen on the even jobs, and none of the odd jobs regressed. But no other recording has a sustain below 0.01, so job 0 is the only evidence for the floor. A sustain of 0 with a note released mid-decay now releases from the current level instead of stopping at once; this case is not recorded.
+  - **Tested and rejected:** a release with its own stored position, decay and release applied one after the other, other float32 orders for the curves, and other ways to round the 0.99 factor.
+  - **Misses that remain** (peak dBFS):
+    - Jobs 7 and 16 (-83, -99): the release starts above sustain and is 1 ulp off from 2 samples after note-off.
+    - Jobs 10, 18 and 22 (-94, -94, -118): from the previous reference sample, the decay predicts the next one exactly only 47 to 93 % of the time; the other jobs score 99.9 to 100 %.
+    - Jobs 2, 3 and 1 (-106, -99, -120): rounding at the end of a curve.
+  - The cause of these misses was not found.
 - **Unison:** nothing is random. Up to 8 voices, panned alternately left and right. Eight small detune offsets were measured and are stored as constants. Modes covered: balanced, even, linear, exponential. The "shepard" mode is not covered. The two layouts that could not be compared had voices missing from the recording's spectrum.
 - **Glide:** linear in semitones over a fixed time. Phase Plant updates it every 64 samples and ramps the frequency in between.
 - **Retriggered mono notes:** the old voice fades out over roughly 10 ms instead of stopping. The exact shape was not identified.
